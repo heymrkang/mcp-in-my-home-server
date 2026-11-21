@@ -54,8 +54,9 @@ ChatGPT/기타 MCP 클라이언트 → 기존 Home MCP /mcp → Windows Bridge �
 3. 최초에 Home MCP URL(https://... 형식, **/mcp 제외**), DEVICE_ID, DEVICE_TOKEN 입력.
 4. "Connected"가 표시되면 계속 켜둔다. 종료는 콘솔에서 Ctrl+C.
 5. 자동 실행을 원하면 Settings.bat 실행 → [1] ON.
-   ON 등록 시 Windows 부팅 때 SYSTEM 백그라운드 Agent가 실행되고, 로그인하면 GUI 도우미도 실행된다.
-   [2] OFF는 자동 시작 해제와 예약작업 종료. 수동 Start.bat에는 영향이 없다.
+   Windows Agent v0.3.0부터 ON 등록과 동시에 SYSTEM Core 예약 작업을 즉시 시작하고 Running을 확인한다.
+   기존 부팅 시 Core / 로그인 시 GUI 트리거는 유지하며, 수동 Start.bat Core가 있으면 먼저 Ctrl+C로 종료해야 한다.
+   실행 중인 예약 Core는 중복 시작하지 않는다. [2] OFF는 자동 시작 해제와 예약 작업 종료다.
 
 Windows Agent는 홈서버로 HTTPS POST를 보낸다. 집/회사 PC에서 18792 포트를 열 필요 없다.
 회사 PC에서는 보안 정책상 외부 통신과 원격 제어 프로그램 실행이 허용되는지 확인한다.
