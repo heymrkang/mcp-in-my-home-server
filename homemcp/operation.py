@@ -28,11 +28,13 @@ def inside(root, path):
     return path == root or path.startswith(root + "/")
 
 
-def target(value, reads, writing=False):
+def target(value, reads, writing=False, *, root=None):
+    if root is None:
+        root = ROOT
     need(isinstance(value, str) and 0 < len(value) <= 4096 and not any(c in value for c in "\x00\r\n"), "INVALID_PATH")
     need(".." not in value.split("/"), "PATH_TRAVERSAL_REJECTED")
-    path = os.path.normpath(value if value.startswith("/") else ROOT + "/" + value)
-    need(inside(ROOT, path) or (not writing and any(inside(item, path) for item in reads)), "PATH_NOT_ALLOWED")
+    path = os.path.normpath(value if value.startswith("/") else root + "/" + value)
+    need(inside(root, path) or (not writing and any(inside(item, path) for item in reads)), "PATH_NOT_ALLOWED")
     return path
 
 
@@ -65,11 +67,11 @@ def open_file(path, flags):
     return fd
 
 
-def list_files(args, reads):
-    path = target(args.get("path", "."), reads)
+def list_files(args, reads, *, root=None, open_directory=directory):
+    path = target(args.get("path", "."), reads, root=root)
     limit = args.get("limit", 100)
     need(type(limit) is int and 1 <= limit <= 200, "INVALID_LIMIT")
-    fd = directory(path)
+    fd = open_directory(path)
     rows, truncated = [], False
     try:
         with os.scandir(fd) as entries:
@@ -86,11 +88,11 @@ def list_files(args, reads):
     return {"path": path, "entries": sorted(rows, key=lambda row: row["name"]), "truncated": truncated}
 
 
-def read_file(args, reads):
-    path = target(args.get("path"), reads)
+def read_file(args, reads, *, root=None, open_regular=open_file):
+    path = target(args.get("path"), reads, root=root)
     offset, limit = args.get("offset", 0), args.get("limit", 32768)
     need(type(offset) is int and 0 <= offset <= 1024**3 and type(limit) is int and 1 <= limit <= 65536, "INVALID_LIMIT")
-    fd = open_file(path, os.O_RDONLY)
+    fd = open_regular(path, os.O_RDONLY)
     try:
         info = os.fstat(fd)
         content = os.pread(fd, limit, offset)
@@ -103,12 +105,12 @@ def read_file(args, reads):
 
 
 
-def read_image(args, reads):
+def read_image(args, reads, *, root=None, open_regular=open_file):
     """Read a size-bounded PNG through the existing no-symlink path policy."""
     need(isinstance(args, dict) and set(args) == {"path"}, "INVALID_IMAGE_ARGUMENTS")
-    path = target(args["path"], reads)
+    path = target(args["path"], reads, root=root)
     need(path.lower().endswith(".png"), "IMAGE_TYPE_UNSUPPORTED")
-    fd = open_file(path, os.O_RDONLY)
+    fd = open_regular(path, os.O_RDONLY)
     try:
         size = os.fstat(fd).st_size
         need(33 <= size <= MAX_IMAGE, "IMAGE_SIZE_INVALID")
@@ -128,15 +130,20 @@ def read_image(args, reads):
         os.close(fd)
 
 
-def write_file(args, reads):
-    path = target(args.get("path"), reads, writing=True)
-    need(path != ROOT, "INVALID_FILE_PATH")
+def write_data(args):
     content = args.get("content")
     need(isinstance(content, str), "TEXT_REQUIRED")
     data = content.encode("utf-8")
     need(len(data) <= MAX_FILE, "FILE_TOO_LARGE")
     expected = args.get("expected_sha256")
     need(expected is None or (isinstance(expected, str) and re.fullmatch(r"[a-f0-9]{64}", expected)), "INVALID_HASH")
+    return data, expected
+
+
+def write_file(args, reads):
+    path = target(args.get("path"), reads, writing=True)
+    need(path != ROOT, "INVALID_FILE_PATH")
+    data, expected = write_data(args)
     # Missing hash means CREATE ONLY. Existing contents must have been read first.
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL if expected is None else os.O_RDWR
     fd = open_file(path, flags)
@@ -159,10 +166,10 @@ def write_file(args, reads):
         os.close(fd)
 
 
-def mkdir(args, reads):
-    path = target(args.get("path"), reads, writing=True)
-    need(path != ROOT, "PATH_EXISTS")
-    fd = directory(os.path.dirname(path))
+def mkdir(args, reads, *, root=None, open_directory=directory):
+    path = target(args.get("path"), reads, writing=True, root=root)
+    need(path != (ROOT if root is None else root), "PATH_EXISTS")
+    fd = open_directory(os.path.dirname(path))
     try:
         os.mkdir(os.path.basename(path), mode=0o750, dir_fd=fd)
     finally:

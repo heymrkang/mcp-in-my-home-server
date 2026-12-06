@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import stat
 from dataclasses import dataclass
 from pathlib import Path
@@ -11,6 +12,8 @@ from urllib.parse import urlsplit
 WORKSPACE = "/mnt/storage/dev"
 SOURCE = WORKSPACE + "/server"
 INSTALL = "/opt/home-mcp"
+TUNNEL_WORKSPACE = WORKSPACE + "/workspace"
+TUNNEL_SOURCE = INSTALL + "/src"
 STATE = "/var/lib/home-mcp/private"
 SOCKET = "/run/home-mcp-runner.sock"
 SCOPE = "home:tools"
@@ -47,10 +50,20 @@ class Config:
     port: int = 18790
     timeout: int = 60
     output_limit: int = 65536
+    public_prefix: str = ""
+
+    @property
+    def mcp_path(self) -> str:
+        return self.public_prefix or "/mcp"
+
+    @property
+    def issuer(self) -> str:
+        # The SDK normalizes a bare authority to a trailing slash.
+        return self.origin + (self.public_prefix or "/")
 
     @property
     def resource(self) -> str:
-        return self.origin + "/mcp"
+        return self.origin + self.mcp_path
 
     @property
     def host(self) -> str:
@@ -61,8 +74,14 @@ def load_config(path: str = "/etc/home-mcp/config.json") -> Config:
     data = json.loads(admin_file(path))
     keys = {"version", "public_origin", "workspace", "source_checkout", "listen_host", "listen_port",
             "read_only_paths", "oauth_redirect_uris", "command_timeout_seconds", "output_limit_bytes"}
-    require(isinstance(data, dict) and set(data) == keys and data["version"] == 1, "CONFIG_SCHEMA_INVALID")
-    require(data["workspace"] == WORKSPACE and data["source_checkout"] == SOURCE, "WORKSPACE_POLICY_FIXED")
+    require(isinstance(data, dict) and set(data) - {"public_prefix"} == keys and data["version"] == 1,
+            "CONFIG_SCHEMA_INVALID")
+    prefix = data.get("public_prefix", "")
+    require(isinstance(prefix, str) and (prefix == "" or re.fullmatch(r"/[a-z0-9][a-z0-9-]{0,62}", prefix)),
+            "PUBLIC_PREFIX_INVALID")
+    expected_workspace, expected_source = (TUNNEL_WORKSPACE, TUNNEL_SOURCE) if prefix else (WORKSPACE, SOURCE)
+    require(data["workspace"] == expected_workspace and data["source_checkout"] == expected_source,
+            "WORKSPACE_POLICY_FIXED")
     require(data["listen_host"] == "127.0.0.1", "PUBLIC_BIND_FORBIDDEN")
     origin = data["public_origin"]
     url = urlsplit(origin)
@@ -78,6 +97,7 @@ def load_config(path: str = "/etc/home-mcp/config.json") -> Config:
                 "REDIRECT_REJECTED")
     reads = data["read_only_paths"]
     require(isinstance(reads, list) and len(reads) <= 16, "READ_PATHS_INVALID")
+    require(not prefix or not reads, "TUNNEL_WORKSPACE_ONLY")
     for item in reads:
         require(isinstance(item, str) and item.startswith("/") and os.path.normpath(item) == item
                 and not any(c in item for c in "\x00\r\n"), "READ_PATH_INVALID")
@@ -92,4 +112,4 @@ def load_config(path: str = "/etc/home-mcp/config.json") -> Config:
                                    ("output_limit_bytes", 4096, 131072)]:
         require(type(data[key]) is int and minimum <= data[key] <= maximum, "CONFIG_LIMIT_INVALID")
     return Config(origin, tuple(redirects), tuple(reads), data["listen_port"],
-                  data["command_timeout_seconds"], data["output_limit_bytes"])
+                  data["command_timeout_seconds"], data["output_limit_bytes"], prefix)

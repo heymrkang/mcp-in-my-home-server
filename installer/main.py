@@ -39,13 +39,15 @@ def git(*args, capture=True):
                 '-C', SOURCE, *args], capture=capture, timeout=180)
 
 
-def snapshot(release, reference):
-    no_links(SOURCE)
-    need((SOURCE / '.git').is_dir() and not (SOURCE / '.git').is_symlink(), 'Clone into /mnt/storage/dev/server first')
-    sha = git('rev-parse', '--verify', reference + '^{commit}').strip()
+def snapshot(release, reference, source=None):
+    source = SOURCE if source is None else source
+    no_links(source)
+    need((source / '.git').is_dir() and not (source / '.git').is_symlink(), f'Clone into {source} first')
+    sha = run(['/usr/bin/git', '-c', f'safe.directory={source}', '-C', source,
+               'rev-parse', '--verify', reference + '^{commit}'], capture=True).strip()
     need(re.fullmatch(r'[a-f0-9]{40}', sha), 'Invalid source commit')
-    command = ['/usr/bin/git', '-c', f'safe.directory={SOURCE}', '-c', 'core.hooksPath=/dev/null',
-               '-c', 'core.fsmonitor=false', '-C', str(SOURCE), 'archive', '--format=tar', sha]
+    command = ['/usr/bin/git', '-c', f'safe.directory={source}', '-c', 'core.hooksPath=/dev/null',
+               '-c', 'core.fsmonitor=false', '-C', str(source), 'archive', '--format=tar', sha]
     result = subprocess.run(command, env=ENV, cwd='/', stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60)
     need(result.returncode == 0 and len(result.stdout) <= 64 * 1024 * 1024, 'Source archive unavailable or too large')
     app = release / 'app'; app.mkdir(mode=0o755)
@@ -217,6 +219,9 @@ def bootstrap(app, python):
 
 
 def deploy(args):
+    need(not Path('/etc/systemd/system/home-mcp-tunnel.service').exists()
+         and not ((ETC / 'config.json').exists() and read_json(ETC / 'config.json').get('public_prefix')),
+         'Use scripts/tunnel for this tunnel installation')
     previous = read_json(CURRENT) if CURRENT.exists() else None
     need(not PENDING.exists(), 'Interrupted installation: run home-mcp rollback (or scripts/manage.py rollback) before retry')
     need(args.command != 'update' or previous, 'Not installed; use install')

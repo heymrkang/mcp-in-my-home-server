@@ -1,0 +1,10 @@
+#!/usr/bin/python3 -B
+"""Local administrator entry point for the Home MCP tunnel profile."""
+import sys
+from pathlib import Path
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from installer.tunnel import main
+
+if __name__ == "__main__":
+    main()

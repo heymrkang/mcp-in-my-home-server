@@ -35,7 +35,9 @@ class Guard:
             return await reject(403)
         if scope["method"] not in {"GET", "HEAD", "POST", "DELETE"}:
             return await reject(405)
-        cap = 2 * 1024 * 1024 if scope["path"] in {"/mcp", "/windows-agent/v1/result"} else 16384
+        large_body = (scope["path"] == self.config.mcp_path or
+                      (not self.config.public_prefix and scope["path"] == "/windows-agent/v1/result"))
+        cap = 2 * 1024 * 1024 if large_body else 16384
         body = bytearray()
         async def collect():
             while True:

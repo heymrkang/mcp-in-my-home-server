@@ -73,6 +73,7 @@ class AuthStore:
         self.config, self.owner = config, owner
         self.db = sqlite3.connect(filename, isolation_level=None, timeout=5)
         self.db.row_factory = sqlite3.Row
+        self.db.execute("PRAGMA temp_store=MEMORY")
         self.db.execute("PRAGMA foreign_keys=ON")
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.execute("PRAGMA busy_timeout=5000")
