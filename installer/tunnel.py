@@ -20,6 +20,7 @@ from .common import (ETC, ROOT, InstallError, directory, link, need, read_json,
                      root_owned, run, sha256, write, write_json)
 from .main import snapshot
 from .tunnel_storage import prepare_storage
+from homemcp import __version__
 from homemcp.bootstrap import create_owner
 from homemcp.config import TUNNEL_SOURCE, TUNNEL_WORKSPACE, PolicyError, load_config
 
@@ -62,6 +63,7 @@ def verify(public=False, attempts=1):
     routes = [config.public_prefix + "/health", "/.well-known/oauth-protected-resource" + config.mcp_path,
               "/.well-known/oauth-authorization-server" + config.public_prefix]
     opener = request.build_opener(request.ProxyHandler({}))
+    opener.addheaders = [("User-Agent", f"Home-MCP-Verifier/{__version__}")]
     for attempt in range(attempts):
         try:
             for index, path in enumerate(routes):
