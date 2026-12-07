@@ -1,6 +1,6 @@
-# SSD에 설치하는 Home MCP와 HDD 작업장
+# SSD에서 동작하는 Home MCP
 
-Ubuntu 호스트에서 실행한다. 부트스트랩 상태에서 호스트 메모리, 가동 시간, 디스크 모델·용량·파티션을 확인할 수 있다. 파일 작업은 관리자가 등록한 ext4 디스크에서 시작한다. 한 개의 서비스가 기존 cloudflared를 통해 인증된 MCP를 제공한다.
+Ubuntu 호스트에서 실행한다. 게이트웨이, 소유자 OAuth, 호스트 명령 브로커와 기본 작업장은 SSD에 있다. HDD가 분리되어도 호스트 조회, 파일 작업과 관리자 명령을 사용할 수 있다. 등록된 HDD 작업장은 대용량 파일을 위한 선택 경로다.
 
 ## SSD에 설치
 
@@ -14,7 +14,17 @@ sudo git clone --branch main --single-branch https://github.com/heymrkang/mcp-in
 sudo /opt/home-mcp/src/scripts/tunnel install
 ```
 
-설치기는 커밋된 소스를 관리자 소유 실행 디렉터리에 배치하고 `home-mcp-tunnel.service`를 시작한다. 초기 연결에 필요한 자격증명 원본은 `/var/lib/home-mcp/setup-credentials.json`에 root 전용으로 생성한다. 업데이트할 때는 `sudo git -C /opt/home-mcp/src pull --ff-only origin main` 후 같은 `scripts/tunnel install`을 실행한다. 설치 때 로컬 상태, OAuth 메타데이터, 미인증 요청의 401을 확인한다.
+설치기는 커밋된 소스를 관리자 소유 실행 디렉터리에 배치하고 `home-mcp-tunnel.service`를 시작한다. 초기 연결에 필요한 자격증명 원본은 `/var/lib/home-mcp/setup-credentials.json`에 root 전용으로 생성한다. 설치 때 OAuth discovery, 미인증 요청의 HTTP 401, 로컬 브로커의 UID와 호스트 마운트 네임스페이스를 확인한다.
+
+기존 설치를 업데이트할 때는 서버에서 아래를 실행한다.
+
+```bash
+sudo git -C /opt/home-mcp/src pull --ff-only origin main &&
+sudo /opt/home-mcp/src/scripts/tunnel install &&
+sudo /opt/home-mcp/src/scripts/tunnel verify --public
+```
+
+이전 터널 설치에서 처음 업데이트한 뒤에는 같은 OAuth 클라이언트 정보와 소유자 비밀번호로 다시 연결한다. 새로 승인한 세션에는 root 실행 권한이 부여되며 이후 세션은 SSD에 유지된다. 기존 HDD 작업 파일과 기존 HDD의 인증·작업 기록은 보존된다. 설치기가 이전 HDD 마운트 의존성을 제거한다.
 
 ## 기존 Cloudflare Tunnel에 경로 추가
 
@@ -42,9 +52,11 @@ sudo cat /var/lib/home-mcp/setup-credentials.json
 
 ChatGPT의 MCP 서버 URL은 `https://mcp.12190529.xyz/home-mcp`다. 끝에 슬래시를 붙이면 다른 경로다. 인증은 OAuth를 선택하고 로컬 파일의 `client_id`와 `client_secret`을 입력한다. 연결 시 브라우저가 요청하는 비밀번호는 `owner_password`다. ChatGPT 관리 화면에 표시된 리디렉션 URI가 초기 설정과 다르면 `/etc/home-mcp/config.json`의 `oauth_redirect_uris`에 표시된 주소를 정확히 등록하고 서비스를 재시작한다.
 
-`host_status`는 부팅 시간 경과, RAM과 디스크 인벤토리를 조회한다. `workspace_status`는 현재 파일 작업 가능 여부를 반환한다. 부트스트랩에서 OAuth 세션은 RAM에서만 유지되어 서비스를 재시작하면 다시 인증해야 한다.
+`host_status`는 가동 시간, RAM과 디스크 인벤토리를 조회한다. `workspace_status`는 기본 SSD 작업장과 등록된 HDD 작업장의 상태를 반환한다. 파일 도구에서 상대 경로는 SSD를 사용한다. HDD를 사용하려면 `/mnt/storage/dev/workspace`로 시작하는 절대 경로를 지정한다. HDD 접근은 등록 UUID와 실제 마운트가 일치할 때 동작한다.
 
-## WD HDD 활성화
+`host_run`은 소유자 OAuth로 인증된 세션에서 호스트 root 명령을 실행한다. 명령별 웹 승인이나 대상 등록은 필요 없다. 시스템 서비스, 디스크 및 설치된 Docker를 관리할 수 있다. 첫 동작 검증에는 `host_run(command="id -u")`를 사용한다. 명령 한도는 120초, stdout과 stderr는 각각 64KiB다. 연결이 끊겼을 때는 실제 결과를 확인한 뒤 다시 실행한다.
+
+## WD HDD 작업장 등록
 
 ```bash
 lsblk -o NAME,MODEL,TRAN,SIZE,FSTYPE,UUID,MOUNTPOINTS
@@ -70,17 +82,19 @@ read -r -p 'WD ext4 UUID: ' wd_uuid
 sudo /opt/home-mcp/src/scripts/tunnel enable-storage "$wd_uuid"
 ```
 
-이 단계에서 서비스가 한 번 재시작되고 새 OAuth DB가 HDD에 생긴다. ChatGPT에서 한 번 다시 인증한다. 작업장은 `/mnt/storage/dev/workspace`, 비공개 런타임은 `/mnt/storage/dev/.home-mcp`에 둔다. 이 디렉터리는 서비스 계정 전용이다. 등록 때 마운트와 fstab이 일치해야 하며 다른 소유자의 기존 작업 디렉터리가 있으면 관리자에게 알려준다.
+등록하면 서비스 계정 전용 `/mnt/storage/dev/workspace`가 준비된다. 등록 때 실제 마운트와 fstab이 일치해야 한다. 기존 작업 디렉터리가 다른 소유자에 속하면 설치기가 상태를 알린다. 게이트웨이는 계속 실행되고 현재 OAuth 연결을 사용할 수 있다.
 
 | 위치 | 용도 |
 | --- | --- |
-| SSD `/opt/home-mcp`, `/etc/home-mcp`, `/var/lib/home-mcp` | 소스, 실행본, Python 환경, 서비스 설정과 초기 인증 정보 |
-| HDD `/mnt/storage/dev/workspace` | MCP로 생성하거나 편집한 폴더와 파일 |
-| HDD `/mnt/storage/dev/.home-mcp` | OAuth DB와 WAL, `operations.log`, `tmp`, `cache` |
+| SSD `/opt/home-mcp`, `/etc/home-mcp` | 소스, 실행본, Python 환경과 설정 |
+| SSD `/var/lib/home-mcp/private` | 인증 상태, SQLite OAuth DB, 회전하는 파일 도구 로그 |
+| SSD `/var/lib/home-mcp/workspace` | 기본 파일 작업장 |
+| RAM `/run/home-mcp-tunnel-root` | 호스트 명령에 제공하는 임시 디렉터리 |
+| HDD `/mnt/storage/dev/workspace` | 대용량 파일의 선택 작업장 |
 | HDD `/mnt/storage/mcp/maker-mcp` 및 `/mnt/storage/mcp/pixelfx-mcp` | 추후 두 서비스를 설치할 위치 |
 
-서비스 로그는 작업 이름과 성공 여부만 기록하고 회전한다. Ubuntu 자체의 systemd 시작·종료 기록은 시스템 저널 설정을 따른다. 마운트가 내려가면 서비스도 내려간다. 지정한 UUID 장치가 다시 인식되면 udev가 마운트를 요청하고 systemd가 게이트웨이를 시작한다. 재연결 후 `findmnt --mountpoint /mnt/storage`, `systemctl status home-mcp-tunnel` 및 `scripts/tunnel verify --public`으로 확인할 수 있다. 정상 분리할 때는 먼저 SSH에서 `sudo systemctl stop mnt-storage.mount`로 파일시스템을 내려라.
+파일 도구 로그에는 작업 이름과 성공 여부가 기록된다. Ubuntu 자체의 systemd 로그는 시스템 저널 설정을 따른다. 정상 분리할 때는 작업을 끝내고 SSH에서 `sudo systemctl stop mnt-storage.mount`로 파일시스템을 내린다. 지정한 UUID 장치가 다시 인식되면 udev가 마운트를 요청한다. 재연결은 `findmnt --mountpoint /mnt/storage`와 `workspace_status`의 `storage_ready`로 확인한다.
 
-터널 설치판의 도구는 `host_status`, `workspace_status`, `files_list`, `files_read`, `files_image`, `files_write`, `files_mkdir`다. 디스크 포맷, 마운트 정책 변경, 서비스 설치 등 관리자 작업은 SSH에서 수행한다. 이 호스트의 기존 SSH 터널은 이 설치와 독립적으로 동작한다.
+터널 설치판의 도구는 `host_status`, `workspace_status`, `files_list`, `files_read`, `files_image`, `files_write`, `files_mkdir`, `host_run`이다. 호스트 초기 설치와 업데이트는 SSH에서 실행한다.
 
 향후 Maker와 PixelFX는 각각 별도 loopback 포트와 경로를 사용한다. 해당 앱이 실제 경로, 자체 인증과 discovery를 지원할 때 각 앱의 route를 추가한다. 이 설치는 두 앱을 설치하거나 포트를 배정하지 않는다.

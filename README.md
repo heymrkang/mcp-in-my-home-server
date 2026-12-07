@@ -4,7 +4,7 @@ ChatGPT에서 개인 홈 서버의 파일·명령·Git·빌드·등록된 관리
 
 ## Cloudflare Tunnel을 쓰는 홈서버
 
-SSD에 Home MCP를 설치하고 WD HDD에 작업 파일과 로그를 두는 구성은 [터널 설치 절차](docs/TUNNEL.md)를 따른다. 설치 명령은 `sudo /opt/home-mcp/src/scripts/tunnel install`이다. HDD 준비 전에도 호스트 상태를 볼 수 있고, UUID 등록 후 파일 도구를 사용할 수 있다. 아래 설치 절차는 기존 프록시·러너 구성용이다.
+서비스와 OAuth, 기본 작업장을 SSD에 두는 구성은 [터널 설치 절차](docs/TUNNEL.md)를 따른다. 설치 명령은 `sudo /opt/home-mcp/src/scripts/tunnel install`이다. 파일 도구와 소유자 OAuth로 인증한 `host_run`을 HDD 없이도 사용할 수 있다. 아래 설치 절차는 기존 프록시·러너 구성용이다.
 
 ## 진행 상태
 

@@ -1,0 +1,17 @@
+[Unit]
+Description=Home MCP host command broker
+Requires=home-mcp-tunnel-root.socket
+After=home-mcp-tunnel-root.socket
+
+[Service]
+Type=simple
+User=root
+Group=root
+WorkingDirectory=/opt/home-mcp/tunnel-release/app
+ExecStart=/usr/bin/python3 -B -s -m homemcp.tunnel_broker
+RuntimeDirectory=home-mcp-tunnel-root
+RuntimeDirectoryMode=0700
+UMask=0077
+# Use the host mount namespace so disk-management commands affect the host.
+KillMode=control-group
+LimitCORE=0

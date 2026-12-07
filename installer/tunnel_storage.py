@@ -103,7 +103,7 @@ def _child(parent, name, uid, gid, mode, stage, mount_id):
 
 
 def prepare_storage(uuid: str, uid: int, gid: int) -> None:
-    """Verify the mount before creating the workspace. Never mounts or formats a disk."""
+    """Verify the mount before creating the HDD workspace."""
     need(os.geteuid() == 0 and uid > 0 and gid > 0, 'Root installer and a dedicated service user are required')
     try:
         need(isinstance(uuid, str) and str(UUID(uuid)) == uuid, 'Use the canonical lowercase filesystem UUID')
@@ -124,9 +124,6 @@ def prepare_storage(uuid: str, uid: int, gid: int) -> None:
         stack.callback(os.close, stage)
         dev = stack.enter_context(_child(root, 'dev', 0, 0, 0o755, stage, mount_id))
         stack.enter_context(_child(dev, 'workspace', uid, gid, 0o700, stage, mount_id))
-        state = stack.enter_context(_child(dev, '.home-mcp', uid, gid, 0o700, stage, mount_id))
-        for name in ('tmp', 'cache'):
-            stack.enter_context(_child(state, name, uid, gid, 0o700, stage, mount_id))
         live = directory(MOUNT)
         stack.callback(os.close, live)
         need(_verify_disk(live, disk.st_rdev) == mount_id and os.path.samestat(os.fstat(root), os.fstat(live)),

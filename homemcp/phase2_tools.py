@@ -6,17 +6,19 @@ from .runner_client import call as runner_call
 from .broker_client import call as broker_call
 
 
+async def invoke(client, name, arguments):
+    try:
+        value = await client(name, arguments)
+    except PolicyError as exc:
+        value = {"ok": False, "error": str(exc)}
+    return CallToolResult(content=[TextContent(type="text", text=json.dumps(value, ensure_ascii=False))],
+                          structuredContent=value, isError=not value.get("ok", False))
+
+
 def register(mcp, security):
     read = ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False)
     write = ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHint=False, openWorldHint=False)
     external = ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHint=False, openWorldHint=True)
-    async def invoke(client, name, arguments):
-        try:
-            value = await client(name, arguments)
-        except PolicyError as exc:
-            value = {"ok": False, "error": str(exc)}
-        return CallToolResult(content=[TextContent(type="text", text=json.dumps(value, ensure_ascii=False))],
-                              structuredContent=value, isError=not value.get("ok", False))
 
     @mcp.tool(title="긴 작업 시작", annotations=write, meta=security)
     async def task_start(request_key: str, command: str, cwd: str = ".", timeout_seconds: int = 1800) -> CallToolResult:
@@ -53,15 +55,7 @@ def register(mcp, security):
                 args[key] = value
         return await invoke(runner_call, "git_task", {"request_key": request_key, "task": args})
 
-    @mcp.tool(title="호스트 root·Docker 즉시 실행", annotations=external, meta=security)
-    async def host_run(command: str, cwd: str = "/", timeout_seconds: int = 60) -> CallToolResult:
-        """Run arbitrary commands on the host as root, without owner web approval.
-        Includes full Docker socket access via Docker CLI, Docker Compose, systemctl,
-        host files and services. Available to both OAuth and mobile API-key sessions.
-        Timeout is at most 120 seconds; output is bounded. Do not automatically
-        retry failed or uncertain commands, especially destructive changes."""
-        return await invoke(broker_call, "host_run",
-                            {"command": command, "cwd": cwd, "timeout_seconds": timeout_seconds})
+    register_host_run(mcp, security)
 
     @mcp.tool(title="관리 가능 대상", annotations=read, meta=security)
     async def admin_catalog() -> CallToolResult:
@@ -99,3 +93,17 @@ def register(mcp, security):
     async def admin_cancel(request_id: str) -> CallToolResult:
         """Cancel pending approvals or request stopping an executing managed operation. Does not undo host changes."""
         return await invoke(broker_call, "admin_cancel", {"id": request_id})
+
+
+def register_host_run(mcp, security, caller=broker_call):
+    external = ToolAnnotations(readOnlyHint=False, destructiveHint=True,
+                               idempotentHint=False, openWorldHint=True)
+
+    @mcp.tool(title="호스트 root·Docker 즉시 실행", annotations=external, meta=security)
+    async def host_run(command: str, cwd: str = "/", timeout_seconds: int = 60) -> CallToolResult:
+        """Run arbitrary commands on the host as root after MCP authentication.
+        Supports Docker, systemctl, disk administration and host files.
+        Timeout is at most 120 seconds; output is bounded. Check actual effects
+        before retrying a failed or uncertain command."""
+        return await invoke(caller, "host_run",
+                            {"command": command, "cwd": cwd, "timeout_seconds": timeout_seconds})

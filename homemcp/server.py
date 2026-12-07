@@ -1,6 +1,7 @@
 """OAuth and optional static bearer MCP gateway with root broker commands."""
 from __future__ import annotations
 import asyncio
+from functools import partial
 import json
 import os
 import pwd
@@ -17,11 +18,12 @@ from starlette.responses import JSONResponse
 from starlette.routing import Route
 from .auth_store import AuthStore, read_owner
 from .api_key import load_hash, matches
+from .broker_client import TUNNEL_BROKER_SOCKET, call as broker_call
 from .config import PolicyError, SCOPE, STATE, WORKSPACE, load_config, require
 from .http_guard import Guard
 from .oauth import OAuth
 from .runner_client import call
-from .phase2_tools import register as register_phase2
+from .phase2_tools import register as register_phase2, register_host_run
 from .windows_bridge import WindowsHub, register_windows
 
 
@@ -32,9 +34,9 @@ def create_app():
     # The tunnel unit must never start in the legacy host-administration profile.
     mode = os.environ.get("HOME_MCP_TUNNEL_MODE")
     if mode is not None or config.public_prefix:
-        require(bool(config.public_prefix) and mode in {"bootstrap", "storage"}, "TUNNEL_PROFILE_REQUIRED")
+        require(bool(config.public_prefix) and mode == "ssd", "TUNNEL_PROFILE_REQUIRED")
         from .tunnel_runtime import TunnelRuntime
-        tunnel = TunnelRuntime(mode)
+        tunnel = TunnelRuntime()
         store = AuthStore(tunnel.database, config, owner)
         mobile_hash = None
     else:
@@ -133,6 +135,7 @@ def create_app():
         async def host_status() -> CallToolResult:
             """Show uptime, memory and disk inventory using fixed read-only system data."""
             return await invoke("host_status", {})
+        register_host_run(mcp, security, partial(broker_call, socket_path=TUNNEL_BROKER_SOCKET))
     else:
         @mcp.tool(title="짧은 터미널 실행", annotations=write, meta=security)
         async def terminal_run(command: str, cwd: str = ".", timeout_seconds: int = 60) -> CallToolResult:

@@ -1,6 +1,7 @@
 [Unit]
 Description=Home MCP loopback gateway for Cloudflare Tunnel
-After=network.target
+Requires=home-mcp-tunnel-root.socket
+After=network.target home-mcp-tunnel-root.socket
 
 [Service]
 Type=simple
@@ -8,7 +9,7 @@ User=home-mcp
 Group=home-mcp
 WorkingDirectory=/opt/home-mcp/tunnel-release/app
 ExecStart=/opt/home-mcp/tunnel-release/venv/bin/python -B -s -m homemcp.server
-Environment=HOME_MCP_TUNNEL_MODE=bootstrap PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
+Environment=HOME_MCP_TUNNEL_MODE=ssd PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
 UMask=0077
 Restart=on-failure
 RestartSec=4
@@ -16,6 +17,7 @@ NoNewPrivileges=yes
 CapabilityBoundingSet=
 DevicePolicy=closed
 ProtectSystem=strict
+ReadWritePaths=/var/lib/home-mcp/private /var/lib/home-mcp/workspace -/mnt
 ProtectHome=yes
 ProtectKernelTunables=yes
 ProtectKernelModules=yes

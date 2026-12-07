@@ -1,6 +1,6 @@
 """Checks for the UUID guard and the tunnel profile's descriptor-pinned file tools."""
 import base64
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager
 import errno
 import hashlib
 import os
@@ -104,23 +104,20 @@ class TunnelFileTests(unittest.TestCase):
         self.assertTrue(result["ok"], result)
         self.assertEqual(result["result"]["data"], encoded)
 
-    def test_private_state_requires_gateway_ownership_and_private_mode(self):
-        fd = os.open(self.private, files.DIRECTORY_FLAGS)
-        try:
-            owner = os.fstat(fd).st_uid
-            with patch.object(files, "_data_directory", return_value=nullcontext((fd, 1))):
-                self.private.chmod(0o700)
-                with patch.object(os, "geteuid", return_value=owner):
-                    files.verify_runtime_directory()
-                    self.private.chmod(0o750)
-                    with self.assertRaisesRegex(PolicyError, "TUNNEL_STATE_PERMISSIONS"):
-                        files.verify_runtime_directory()
-                self.private.chmod(0o700)
-                with patch.object(os, "geteuid", return_value=owner + 1):
-                    with self.assertRaisesRegex(PolicyError, "TUNNEL_STATE_PERMISSIONS"):
-                        files.verify_runtime_directory()
-        finally:
-            os.close(fd)
+    def test_ssd_workspace_requires_gateway_ownership_and_private_mode(self):
+        owner = self.root.stat().st_uid
+        self.root.chmod(0o700)
+        with patch.object(files, "TUNNEL_SSD_WORKSPACE", str(self.root)):
+            with patch.object(os, "geteuid", return_value=owner), files._ssd_workspace() as workspace:
+                self.assertEqual(workspace.root, str(self.root))
+            self.root.chmod(0o750)
+            with (patch.object(os, "geteuid", return_value=owner),
+                  self.assertRaisesRegex(PolicyError, "SSD_WORKSPACE_PERMISSIONS"), files._ssd_workspace()):
+                self.fail("group-accessible workspace accepted")
+            self.root.chmod(0o700)
+            with (patch.object(os, "geteuid", return_value=owner + 1),
+                  self.assertRaisesRegex(PolicyError, "SSD_WORKSPACE_PERMISSIONS"), files._ssd_workspace()):
+                self.fail("workspace for another user accepted")
 
     def test_private_sibling_and_links_are_inaccessible(self):
         self.enable_workspace()

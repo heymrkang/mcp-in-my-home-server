@@ -57,8 +57,12 @@ class StorageRegistrationTests(unittest.TestCase):
             access.side_effect = None
             storage.prepare_storage(value, uid, gid)
             dev = root / 'dev'
-            dirs = [dev, dev / 'workspace', dev / '.home-mcp', dev / '.home-mcp/tmp', dev / '.home-mcp/cache']
+            dirs = [dev, dev / 'workspace']
             before = [real_stat(path) for path in dirs]
+            self.assertFalse((dev / '.home-mcp').exists())
+            (dev / '.home-mcp').mkdir()
+            old_db = dev / '.home-mcp/oauth.sqlite3'
+            old_db.write_text('preserve existing state')
             keep = dev / 'workspace/note.md'
             keep.write_text('preserve')
             storage.prepare_storage(value, uid, gid)
@@ -68,6 +72,7 @@ class StorageRegistrationTests(unittest.TestCase):
                 self.assertEqual(ownership[latest.st_ino], (0, 0) if path == dev else (uid, gid))
                 self.assertEqual(stat.S_IMODE(latest.st_mode), 0o755 if path == dev else 0o700)
             self.assertEqual(keep.read_text(), 'preserve')
+            self.assertEqual(old_db.read_text(), 'preserve existing state')
             self.assertEqual(list(root.iterdir()), [dev])
 
     def test_live_mount_must_be_the_whole_writable_selected_ext4_device(self):

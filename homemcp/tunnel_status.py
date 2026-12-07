@@ -1,4 +1,4 @@
-"""Unprivileged, read-only Linux inventory for the tunnel bootstrap service."""
+"""Unprivileged, read-only Linux inventory for the tunnel gateway."""
 from pathlib import Path
 import re
 

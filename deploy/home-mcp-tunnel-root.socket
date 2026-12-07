@@ -1,0 +1,9 @@
+[Unit]
+Description=Home MCP gateway-to-root Unix socket
+
+[Socket]
+ListenStream=/run/home-mcp-tunnel-root.sock
+SocketUser=root
+SocketGroup=home-mcp
+SocketMode=0660
+RemoveOnStop=yes

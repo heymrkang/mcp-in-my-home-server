@@ -4,7 +4,6 @@ from __future__ import annotations
 import asyncio
 import base64
 import binascii
-import html
 import re
 from urllib.parse import parse_qsl, urlencode, unquote
 
@@ -13,7 +12,7 @@ from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse
 from starlette.routing import Route
 
 from .auth_store import AuthStore, verify_password
-from .config import Config, PolicyError, SCOPE, TUNNEL_WORKSPACE, require
+from .config import Config, PolicyError, SCOPE, require
 
 COOKIE = "__Host-home-mcp-auth"
 
@@ -76,8 +75,7 @@ class OAuth:
     async def authorize(self, request: Request):
         try:
             flow, cookie, csrf = self.store.create_flow(unique_pairs(request.query_params.multi_items()))
-            access = (f"ChatGPT에 저장장치 상태 확인과 <code>{html.escape(TUNNEL_WORKSPACE)}</code> 안의 "
-                      "파일 조회·생성·수정 권한을 허용한다."
+            access = ("ChatGPT에 SSD·등록된 HDD 작업장 파일 관리와 호스트 root 명령 실행 권한을 허용한다."
                       if self.config.public_prefix else
                       "ChatGPT에 작업장 파일·터미널, 호스트 root 명령과 등록된 원격 장치 도구 사용을 허용한다.")
             response = HTMLResponse(f"""<!doctype html><html lang="ko"><head><meta charset="utf-8">

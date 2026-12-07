@@ -4,14 +4,16 @@ import hashlib
 import json
 from pathlib import Path
 import re
+from tempfile import TemporaryDirectory
 import unittest
 from urllib.parse import parse_qs, urlsplit
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import httpx
 
 from homemcp import server
 from homemcp.auth_store import AuthStore, digest, password_hash
+from homemcp.broker_client import TUNNEL_BROKER_SOCKET
 from homemcp.config import Config, PolicyError, TUNNEL_SOURCE, TUNNEL_WORKSPACE, load_config
 from homemcp.oauth import OAuth
 
@@ -48,13 +50,18 @@ class TunnelRoutes(unittest.IsolatedAsyncioTestCase):
         self.resource = config.resource
         self.owner = {"client_id": "home-fixture1234567890", "password_hash": password_hash("fixture"),
                       "client_secret_hash": digest("fixture-client-secret")}
-        self.store = AuthStore(":memory:", config, self.owner)
+        data = Path(self.enterContext(TemporaryDirectory()))
+        self.store = AuthStore(str(data / "tunnel-oauth.sqlite3"), config, self.owner)
         self.addCleanup(self.store.db.close)
-        with (patch.dict(server.os.environ, HOME_MCP_TUNNEL_MODE="bootstrap"),
+        self.broker = AsyncMock(return_value={"ok": True, "root": True, "stdout": "0\n"})
+        with (patch.dict(server.os.environ, HOME_MCP_TUNNEL_MODE="ssd"),
               patch.object(server, "load_config", return_value=config),
               patch.object(server.os, "geteuid", return_value=1234),
               patch.object(server.pwd, "getpwnam") as identity,
               patch.object(server, "read_owner", return_value=self.owner),
+              patch.object(server, "broker_call", self.broker),
+              patch("homemcp.tunnel_runtime.DATA", data),
+              patch("homemcp.tunnel_runtime.RotatingFileHandler"),
               patch.object(server, "AuthStore", return_value=self.store)):
             identity.return_value.pw_uid = 1234
             app, _ = server.create_app()
@@ -79,6 +86,13 @@ class TunnelRoutes(unittest.IsolatedAsyncioTestCase):
         for path in ["/mcp", "/home-mcp/", "/oauth/authorize", "/.well-known/oauth-authorization-server",
                      "/maker-mcp", "/pixelfx-mcp", "/.well-known/oauth-protected-resource/maker-mcp"]:
             self.assertEqual((await self.client.get(path)).status_code, 404, path)
+        request = {"jsonrpc": "2.0", "method": "tools/call", "id": 1,
+                   "params": {"name": "host_run", "arguments": {"command": "id -u"}}}
+        async with self.gateway.router.lifespan_context(self.gateway):
+            result = await self.client.post("/home-mcp", json=request,
+                                            headers={"Accept": "application/json, text/event-stream"})
+        self.assertEqual(result.status_code, 401)
+        self.broker.assert_not_awaited()
 
     async def test_owner_consent_and_token(self):
         verifier = "v" * 64
@@ -89,6 +103,7 @@ class TunnelRoutes(unittest.IsolatedAsyncioTestCase):
                  "state": "fixture-state"}
         consent = await self.client.get("/home-mcp/oauth/authorize", params=query)
         self.assertEqual(consent.status_code, 200)
+        self.assertIn("호스트 root 명령", consent.text)
         self.assertIn('action="/home-mcp/oauth/decision"', consent.text)
         self.assertIn("Path=/home-mcp/oauth", consent.headers["set-cookie"])
         form = dict(re.findall(r'type="hidden" name="(flow|csrf)" value="([^"]+)"', consent.text))
@@ -106,11 +121,18 @@ class TunnelRoutes(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(token.status_code, 200)
         bearer = token.json()["access_token"]
         self.assertEqual(self.store.access(bearer)["resource"], self.resource)
+        headers = {"Authorization": "Bearer " + bearer, "Accept": "application/json, text/event-stream"}
         async with self.gateway.router.lifespan_context(self.gateway):
-            tools = await self.client.post("/home-mcp", headers={
-                "Authorization": "Bearer " + bearer, "Accept": "application/json, text/event-stream"},
+            tools = await self.client.post("/home-mcp", headers=headers,
                 json={"jsonrpc": "2.0", "method": "tools/list", "id": 1})
+            host = await self.client.post("/home-mcp", headers=headers,
+                json={"jsonrpc": "2.0", "method": "tools/call", "id": 2,
+                      "params": {"name": "host_run", "arguments": {"command": "id -u"}}})
         self.assertEqual(tools.status_code, 200)
         self.assertEqual({item["name"] for item in tools.json()["result"]["tools"]},
                          {"host_status", "workspace_status", "files_list", "files_read", "files_image",
-                          "files_write", "files_mkdir"})
+                          "files_write", "files_mkdir", "host_run"})
+        self.assertEqual(host.status_code, 200)
+        self.assertEqual(host.json()["result"]["structuredContent"]["stdout"], "0\n")
+        self.broker.assert_awaited_once_with("host_run", {"command": "id -u", "cwd": "/", "timeout_seconds": 60},
+                                            socket_path=TUNNEL_BROKER_SOCKET)

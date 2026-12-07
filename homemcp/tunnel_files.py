@@ -1,4 +1,4 @@
-"""File tools for the tunnel gateway. All user paths stay on the pinned workspace mount."""
+"""File tools confined to the selected, descriptor-pinned workspace."""
 from contextlib import ExitStack, contextmanager
 import fcntl
 import hashlib
@@ -9,7 +9,7 @@ import stat
 from uuid import UUID
 
 from . import operation
-from .config import TUNNEL_WORKSPACE as WORKSPACE, PolicyError, admin_file, require
+from .config import TUNNEL_SSD_WORKSPACE, TUNNEL_WORKSPACE as WORKSPACE, PolicyError, admin_file, require
 
 MOUNT = "/mnt/storage"
 UUID_FILE = "/etc/home-mcp/storage-uuid"
@@ -74,7 +74,7 @@ def verify_mount():
 @contextmanager
 def _data_directory(name):
     with _disk() as (disk, records):
-        # The workspace and private state share a root-controlled parent on the HDD.
+        # Only the root-controlled parent can replace the HDD workspace.
         parent = os.open("dev", DIRECTORY_FLAGS, dir_fd=disk)
         try:
             info = os.fstat(parent)
@@ -95,12 +95,16 @@ def _data_directory(name):
             os.close(parent)
 
 
-def verify_runtime_directory():
-    """Validate private storage before the gateway opens logs and OAuth files."""
-    with _data_directory(".home-mcp") as (fd, _mount):
+@contextmanager
+def _ssd_workspace():
+    fd = operation.directory(TUNNEL_SSD_WORKSPACE)
+    try:
         info = os.fstat(fd)
-        require(info.st_uid == os.geteuid() and info.st_mode & 0o077 == 0,
-                "TUNNEL_STATE_PERMISSIONS")
+        require(info.st_uid == os.geteuid() and not info.st_mode & 0o077,
+                "SSD_WORKSPACE_PERMISSIONS")
+        yield _Files(fd, _mount_id(fd), root=TUNNEL_SSD_WORKSPACE)
+    finally:
+        os.close(fd)
 
 
 @contextmanager
@@ -110,9 +114,10 @@ def _workspace():
 
 
 class _Files:
-    def __init__(self, root_fd, mount_id):
+    def __init__(self, root_fd, mount_id, *, root=None):
         self.root_fd = root_fd
         self.mount_id = mount_id
+        self.root = WORKSPACE if root is None else root
 
     def _same_mount(self, fd):
         require(_mount_id(fd) == self.mount_id, "NESTED_WORKSPACE_MOUNT_REJECTED")
@@ -120,8 +125,8 @@ class _Files:
     def directory(self, path):
         # operation.target already validates the original input. Keep the same
         # boundary here since these descriptors are opened in the gateway itself.
-        require(path == WORKSPACE or path.startswith(WORKSPACE + "/"), "PATH_NOT_ALLOWED")
-        relative = path[len(WORKSPACE):].strip("/")
+        require(path == self.root or path.startswith(self.root + "/"), "PATH_NOT_ALLOWED")
+        relative = path[len(self.root):].strip("/")
         fd = os.dup(self.root_fd)
         try:
             for part in relative.split("/") if relative else ():
@@ -155,8 +160,8 @@ class _Files:
             os.close(pinned)
 
     def write(self, args):
-        path = operation.target(args.get("path"), [], writing=True, root=WORKSPACE)
-        require(path != WORKSPACE, "INVALID_FILE_PATH")
+        path = operation.target(args.get("path"), [], writing=True, root=self.root)
+        require(path != self.root, "INVALID_FILE_PATH")
         data, expected = operation.write_data(args)
         name = os.path.basename(path)
         with ExitStack() as opened:
@@ -215,23 +220,23 @@ class _Files:
         return {"path": path, "bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()}
 
 
-def invoke(operation_name, arguments):
+def invoke(operation_name, arguments, *, ssd=False):
     """Return the same result envelope as the legacy runner, without running a shell."""
     try:
         require(os.geteuid() != 0, "ROOT_GATEWAY_FORBIDDEN")
         require(isinstance(arguments, dict), "INVALID_ARGUMENTS")
-        with _workspace() as files:
+        with (_ssd_workspace() if ssd else _workspace()) as files:
+            root = files.root
             if operation_name == "workspace_status":
-                return {"ok": True, "workspace": WORKSPACE, "storage_ready": True, "mode": "storage",
-                        "root_available_in_runner": False, "read_only_paths": []}
+                return {"ok": True, "workspace": root, "storage_ready": True}
             if operation_name == "files_list":
-                result = operation.list_files(arguments, [], root=WORKSPACE, open_directory=files.directory)
+                result = operation.list_files(arguments, [], root=root, open_directory=files.directory)
             elif operation_name == "files_mkdir":
-                result = operation.mkdir(arguments, [], root=WORKSPACE, open_directory=files.directory)
+                result = operation.mkdir(arguments, [], root=root, open_directory=files.directory)
             elif operation_name == "files_read":
-                result = operation.read_file(arguments, [], root=WORKSPACE, open_regular=files.regular)
+                result = operation.read_file(arguments, [], root=root, open_regular=files.regular)
             elif operation_name == "files_image":
-                result = operation.read_image(arguments, [], root=WORKSPACE, open_regular=files.regular)
+                result = operation.read_image(arguments, [], root=root, open_regular=files.regular)
             elif operation_name == "files_write":
                 result = files.write(arguments)
             else:

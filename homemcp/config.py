@@ -15,6 +15,7 @@ INSTALL = "/opt/home-mcp"
 TUNNEL_WORKSPACE = WORKSPACE + "/workspace"
 TUNNEL_SOURCE = INSTALL + "/src"
 STATE = "/var/lib/home-mcp/private"
+TUNNEL_SSD_WORKSPACE = "/var/lib/home-mcp/workspace"
 SOCKET = "/run/home-mcp-runner.sock"
 SCOPE = "home:tools"
 

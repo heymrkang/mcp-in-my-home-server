@@ -9,7 +9,9 @@ import os
 from pathlib import Path
 import pwd
 import re
+import shutil
 import socket
+import stat
 import sys
 import time
 import tempfile
@@ -22,12 +24,15 @@ from .main import snapshot
 from .tunnel_storage import prepare_storage
 from homemcp import __version__
 from homemcp.bootstrap import create_owner
-from homemcp.config import TUNNEL_SOURCE, TUNNEL_WORKSPACE, PolicyError, load_config
+from homemcp.config import TUNNEL_SOURCE, TUNNEL_SSD_WORKSPACE, TUNNEL_WORKSPACE, PolicyError, load_config
 
 SOURCE = Path(TUNNEL_SOURCE)
 ACTIVE = ROOT / "tunnel-release"
 UNIT = "home-mcp-tunnel.service"
-UNIT_PATH = Path("/etc/systemd/system") / UNIT
+SYSTEMD = Path("/etc/systemd/system")
+UNIT_PATH = SYSTEMD / UNIT
+BROKER_SERVICE = "home-mcp-tunnel-root.service"
+BROKER_SOCKET = "home-mcp-tunnel-root.socket"
 MOUNT_CONF = Path(str(UNIT_PATH) + ".d/20-storage.conf")
 UUID_FILE = ETC / "storage-uuid"
 RULE = Path("/etc/udev/rules.d/90-home-mcp-storage.rules")
@@ -37,9 +42,16 @@ PREFIX = "/home-mcp"
 ACCOUNT = "home-mcp"
 
 
-def managed(path, content):
+def previous_managed(path):
     if path.exists() or path.is_symlink():
-        need(root_owned(path).read_text().startswith(MARK), f"Unmanaged file already exists: {path}")
+        content = root_owned(path).read_text()
+        need(content.startswith(MARK), f"Unmanaged file already exists: {path}")
+        return content
+    return None
+
+
+def managed(path, content):
+    previous_managed(path)
     write(path, MARK + content, 0o644)
 
 
@@ -55,6 +67,38 @@ def account():
          and set(os.getgrouplist(ACCOUNT, user.pw_gid)) == {user.pw_gid},
          "Tunnel account must be unprivileged with a dedicated group")
     return user
+
+
+def prepare_ssd_workspace(user):
+    path = Path(TUNNEL_SSD_WORKSPACE)
+    root_owned(path.parent, directory=True)
+    try:
+        path.mkdir(mode=0o700)
+    except FileExistsError:
+        pass
+    info = path.lstat()
+    # Recover an empty directory if installation stopped before setting its owner.
+    if stat.S_ISDIR(info.st_mode) and info.st_uid == 0 and stat.S_IMODE(info.st_mode) == 0o700 \
+            and not any(path.iterdir()):
+        os.chown(path, user.pw_uid, user.pw_gid, follow_symlinks=False)
+        info = path.lstat()
+    need(stat.S_ISDIR(info.st_mode) and (info.st_uid, info.st_gid) == (user.pw_uid, user.pw_gid)
+         and stat.S_IMODE(info.st_mode) == 0o700, "Unexpected SSD workspace owner or permissions")
+
+
+def verify_broker():
+    probe = """
+import asyncio
+from homemcp.broker_client import TUNNEL_BROKER_SOCKET, call
+command = ('test "$(/usr/bin/readlink /proc/self/ns/mnt)" = "$(/usr/bin/readlink /proc/1/ns/mnt)"'
+           ' && /usr/bin/id -u')
+result = asyncio.run(call("host_run", {"command": command, "timeout_seconds": 5},
+                          socket_path=TUNNEL_BROKER_SOCKET))
+raise SystemExit(0 if result.get("ok") and result.get("stdout", "").strip() == "0" else 1)
+"""
+    run(["/usr/sbin/runuser", "-u", ACCOUNT, "--", ACTIVE / "venv/bin/python", "-B", "-s", "-c", probe],
+        cwd=ACTIVE / "app", timeout=20)
+    print("Verified local command broker: UID 0 and host mount namespace")
 
 
 def verify(public=False, attempts=1):
@@ -86,6 +130,8 @@ def verify(public=False, attempts=1):
                      "Expected HTTP 401 with the matching resource metadata URL")
                 exc.close()
             print(f"Verified {origin}{config.mcp_path}: health, OAuth discovery, HTTP 401 challenge")
+            if not public:
+                verify_broker()
             return
         except (error.URLError, TimeoutError, ConnectionError):
             if attempt + 1 == attempts:
@@ -125,6 +171,55 @@ def install_dependencies(release, previous):
     return venv
 
 
+def activate(release, previous):
+    paths = [SYSTEMD / BROKER_SERVICE, SYSTEMD / BROKER_SOCKET, UNIT_PATH]
+    saved = {path: previous_managed(path) for path in [*paths, MOUNT_CONF]}
+    deploy = release / "app/deploy"
+    new_units = {path: (deploy / path.name).read_text() for path in paths}
+    try:
+        if saved[SYSTEMD / BROKER_SOCKET] is not None:
+            run(["systemctl", "stop", UNIT, BROKER_SERVICE, BROKER_SOCKET])
+        for path, content in new_units.items():
+            managed(path, content)
+        MOUNT_CONF.unlink(missing_ok=True)
+        link(ACTIVE, release)
+        run(["systemctl", "daemon-reload"])
+        # Remove old mnt-storage.mount.wants links when upgrading storage mode.
+        run(["systemctl", "reenable", UNIT])
+        run(["systemctl", "restart", UNIT])
+        verify(attempts=30)
+    except BaseException:
+        run(["systemctl", "stop", UNIT, BROKER_SERVICE, BROKER_SOCKET], check=False)
+        run(["systemctl", "disable", UNIT], check=False)
+        for path, content in saved.items():
+            if content is None:
+                path.unlink(missing_ok=True)
+            else:
+                write(path, content, 0o644)
+        if previous:
+            link(ACTIVE, previous)
+        elif ACTIVE.is_symlink() and ACTIVE.resolve() == release:
+            ACTIVE.unlink()
+        run(["systemctl", "daemon-reload"])
+        if saved[UNIT_PATH] is not None:
+            run(["systemctl", "enable", UNIT])
+            run(["systemctl", "start", UNIT])
+        raise
+
+
+def prune_releases(keep):
+    for path in (ROOT / "releases").iterdir():
+        if path in keep or not re.fullmatch(r"tunnel-[a-f0-9]{12}-[a-z0-9_]+", path.name):
+            continue
+        try:
+            root_owned(path, directory=True)
+            commit = root_owned(path / "source-commit").read_text().strip()
+            if re.fullmatch(r"[a-f0-9]{40}", commit) and path.name.startswith("tunnel-" + commit[:12] + "-"):
+                shutil.rmtree(path)
+        except (InstallError, OSError) as exc:
+            print(f"Could not remove old tunnel release {path.name}: {exc}", file=sys.stderr)
+
+
 def install():
     need(Path("/run/systemd/system").is_dir(), "Install on the Ubuntu systemd host")
     need(Path(__file__).resolve().parents[1] == root_owned(SOURCE, directory=True), "Use /opt/home-mcp/src")
@@ -148,49 +243,35 @@ def install():
     base = directory("/var/lib/home-mcp", 0o711)
     if not (base / "private/owner.json").is_file():
         create_owner(user)
+    prepare_ssd_workspace(user)
     directory(ROOT / "releases")
     sha = run(["git", "-C", SOURCE, "rev-parse", "--verify", "HEAD^{commit}"], capture=True).strip()
     need(re.fullmatch(r"[a-f0-9]{40}", sha), "Invalid checkout")
-    existed = UNIT_PATH.exists()
     previous = ACTIVE.resolve(strict=True) if ACTIVE.is_symlink() else None
     if previous:
         need(previous.is_relative_to(ROOT / "releases"), "Active release is outside the installation")
         root_owned(previous, directory=True)
-    if existed:
-        need(root_owned(UNIT_PATH).read_text().startswith(MARK), "An unmanaged tunnel unit already exists")
-    if previous and existed and (previous / "source-commit").read_text().strip() == sha:
-        run(["systemctl", "enable", "--now", UNIT])
-        verify(attempts=30)
+    if previous and root_owned(previous / "source-commit").read_text().strip() == sha:
+        activate(previous, previous)
         print(f"Already installed {sha}")
         return
     # Use a fresh candidate. An interruption leaves the previous live code intact.
     release = directory(tempfile.mkdtemp(prefix="tunnel-" + sha[:12] + "-", dir=ROOT / "releases"))
-    snapshot(release, sha, source=SOURCE)
-    venv = install_dependencies(release, previous)
-    write(release / "source-commit", sha + "\n", 0o644)
-    # Preflight all runtime imports on the installed interpreter before selecting the release.
-    run([venv / "bin/python", "-B", "-s", "-c",
-         "import homemcp.server, homemcp.tunnel_runtime; from homemcp.config import load_config; load_config()"],
-        cwd=release / "app")
-    unit_text = (release / "app/deploy" / UNIT).read_text()
-    previous_unit = root_owned(UNIT_PATH).read_text() if existed else None
     try:
-        managed(UNIT_PATH, unit_text)
-        link(ACTIVE, release)
-        run(["systemctl", "daemon-reload"])
-        run(["systemctl", "enable", UNIT])
-        run(["systemctl", "restart", UNIT])
-        verify(attempts=30)
+        snapshot(release, sha, source=SOURCE)
+        venv = install_dependencies(release, previous)
+        write(release / "source-commit", sha + "\n", 0o644)
+        run([venv / "bin/python", "-B", "-s", "-c",
+             "import homemcp.server, homemcp.tunnel_runtime; from homemcp.config import load_config; load_config()"],
+            cwd=release / "app")
+        run(["/usr/bin/python3", "-B", "-s", "-c", "import homemcp.tunnel_broker"], cwd=release / "app")
+        activate(release, previous)
     except BaseException:
-        if previous and previous_unit:
-            link(ACTIVE, previous)
-            write(UNIT_PATH, previous_unit, 0o644)
-            run(["systemctl", "daemon-reload"])
-            run(["systemctl", "restart", UNIT])
-        else:
-            run(["systemctl", "disable", "--now", UNIT], check=False)
+        if not ACTIVE.is_symlink() or ACTIVE.resolve() != release:
+            shutil.rmtree(release)
         raise
-    print(f"Installed {sha}. Mode: {'storage' if MOUNT_CONF.exists() else 'bootstrap'}")
+    prune_releases({release, previous})
+    print(f"Installed {sha}. SSD mode. Reconnect OAuth if upgrading from the old tunnel profile.")
 
 
 def enable_storage(value):
@@ -201,19 +282,14 @@ def enable_storage(value):
     need(UNIT_PATH.is_file() and ACTIVE.is_symlink(), "Install the tunnel service first")
     if UUID_FILE.exists():
         need(root_owned(UUID_FILE).read_text().strip() == uuid, "A different disk is already registered")
+    previous_managed(RULE)
     user = account()
     prepare_storage(uuid, user.pw_uid, user.pw_gid)
     write(UUID_FILE, uuid + "\n", 0o644)
-    directory(MOUNT_CONF.parent)
-    managed(MOUNT_CONF, (ACTIVE / "app/deploy/tunnel-storage.conf").read_text())
-    managed(RULE, f'ACTION=="add", SUBSYSTEM=="block", ENV{{ID_FS_UUID}}=="{uuid}", '
+    managed(RULE, f'ACTION=="add", SUBSYSTEM=="block", ENV{{DEVTYPE}}=="partition", ENV{{ID_FS_UUID}}=="{uuid}", '
             'TAG+="systemd", ENV{SYSTEMD_WANTS}+="mnt-storage.mount"\n')
     run(["udevadm", "control", "--reload"])
-    run(["systemctl", "daemon-reload"])
-    run(["systemctl", "reenable", UNIT])
-    run(["systemctl", "restart", UNIT])
-    verify(attempts=30)
-    print("HDD storage enabled. Reconnect OAuth once to create a persistent grant.")
+    print("Optional HDD workspace registered. OAuth and the gateway remain on SSD.")
 
 
 def main():

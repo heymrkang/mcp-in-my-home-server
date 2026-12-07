@@ -1,28 +1,48 @@
-"""Bootstrap must not touch a workspace, SQLite file or log on the host disk."""
+"""HDD loss must leave Home MCP's SSD state and workspace available."""
+import os
+from pathlib import Path
+from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
+from homemcp import tunnel_files, tunnel_runtime
 from homemcp.config import PolicyError
-from homemcp.tunnel_runtime import TunnelRuntime
 
 
 class TunnelRuntimeTests(unittest.TestCase):
-    def test_diskless_operations(self):
-        with (patch("homemcp.tunnel_files.invoke") as files,
-              patch("homemcp.tunnel_runtime.RotatingFileHandler") as log,
-              patch("homemcp.tunnel_runtime.host_status", return_value={"disks": []})):
-            runtime = TunnelRuntime("bootstrap")
-            self.assertEqual(runtime.database, ":memory:")
-            self.assertEqual(runtime.invoke("host_status", {})["result"]["disks"], [])
-            self.assertFalse(runtime.invoke("workspace_status", {})["storage_ready"])
-            for name in ("files_write", "files_mkdir", "files_image", "files_read", "files_list"):
-                self.assertEqual(runtime.invoke(name, {})["error"], "HDD_NOT_ENABLED")
-            files.assert_not_called()
-            log.assert_not_called()
+    def setUp(self):
+        root = Path(self.enterContext(TemporaryDirectory()))
+        self.state, self.workspace = root / "private", root / "workspace"
+        self.state.mkdir()
+        self.workspace.mkdir(mode=0o700)
+        self.uid = os.getuid() or 1001
+        if os.getuid() == 0:
+            os.chown(self.workspace, self.uid, os.getgid())
+        self.enterContext(patch.object(tunnel_runtime, "DATA", self.state))
+        self.enterContext(patch.object(tunnel_runtime, "TUNNEL_SSD_WORKSPACE", str(self.workspace)))
+        self.enterContext(patch.object(tunnel_files, "TUNNEL_SSD_WORKSPACE", str(self.workspace)))
+        self.enterContext(patch.object(os, "geteuid", return_value=self.uid))
+        self.hdd = self.enterContext(patch.object(tunnel_files, "_device",
+                                                 side_effect=PolicyError("STORAGE_DEVICE_UNAVAILABLE")))
+        self.runtime = tunnel_runtime.TunnelRuntime()
+        self.addCleanup(self.runtime.log.handlers[0].close)
 
-    def test_wrong_disk_fails_before_opening_state(self):
-        with (patch("homemcp.tunnel_files.verify_runtime_directory", side_effect=PolicyError("WRONG_DISK")),
-              patch("homemcp.tunnel_runtime.RotatingFileHandler") as log):
-            with self.assertRaisesRegex(PolicyError, "WRONG_DISK"):
-                TunnelRuntime("storage")
-            log.assert_not_called()
+    def test_ssd_tools_work_with_hdd_unavailable(self):
+        self.hdd.assert_not_called()
+        self.assertEqual(self.runtime.database, str(self.state / "tunnel-oauth.sqlite3"))
+        status = self.runtime.invoke("workspace_status", {})
+        self.assertEqual(status["workspace"], str(self.workspace))
+        self.assertTrue(status["workspace_ready"])
+        self.assertFalse(status["storage_ready"])
+        self.assertTrue(self.runtime.invoke("host_status", {})["ok"])
+        self.assertTrue(self.runtime.invoke("files_mkdir", {"path": "docs"})["ok"])
+        self.assertTrue(self.runtime.invoke("files_write", {"path": "docs/note", "content": "SSD"})["ok"])
+        result = self.runtime.invoke("files_read", {"path": str(self.workspace / "docs/note")})
+        self.assertEqual(result["result"]["text"], "SSD")
+        self.assertTrue((self.state / "operations.log").is_file())
+
+    def test_explicit_hdd_write_never_falls_back_to_ssd(self):
+        path = tunnel_runtime.TUNNEL_WORKSPACE + "/memo"
+        result = self.runtime.invoke("files_write", {"path": path, "content": "HDD"})
+        self.assertEqual(result, {"ok": False, "error": "STORAGE_DEVICE_UNAVAILABLE"})
+        self.assertEqual(list(self.workspace.iterdir()), [])

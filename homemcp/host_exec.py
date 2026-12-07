@@ -25,13 +25,15 @@ def validate_command(args):
     return command, cwd, timeout
 
 
-async def run_host(args):
+async def run_host(args, *, temporary_directory=None):
     command, cwd, timeout = validate_command(args)
     require(os.geteuid() == 0, "ROOT_BROKER_REQUIRED")
     require(Path(cwd).is_dir(), "HOST_CWD_INVALID")
     env = {"PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
            "HOME": "/root", "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8",
            "DOCKER_HOST": "unix:///var/run/docker.sock", "GIT_TERMINAL_PROMPT": "0"}
+    if temporary_directory is not None:
+        env["TMPDIR"] = temporary_directory
     started = time.monotonic()
     proc = await asyncio.create_subprocess_exec(
         "/bin/bash", "--noprofile", "--norc", "-c", command,
