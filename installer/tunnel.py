@@ -302,6 +302,22 @@ def enable_storage(value, *, primary=False):
     print(f"HDD workspace registered: {WORKSPACE if primary else TUNNEL_WORKSPACE}")
 
 
+def windows(command, device):
+    need(UNIT_PATH.is_file() and ACTIVE.is_symlink(), "Install the tunnel service first")
+    release = root_owned(ACTIVE.resolve(strict=True), directory=True)
+    need(release.is_relative_to(ROOT / "releases"), "Active release is outside the installation")
+    need((command in {"enroll", "revoke"}) == bool(device), "Provide a device ID for enroll or revoke")
+    if command in {"init", "enroll"}:
+        user = account()
+        uuid = root_owned(UUID_FILE).read_text().strip()
+        prepare_storage(uuid, user.pw_uid, user.pw_gid, windows=True)
+    arguments = ["/usr/sbin/runuser", "-u", ACCOUNT, "--", release / "venv/bin/python",
+                 "-B", "-s", "-m", "homemcp.windows_bridge", "--tunnel", command]
+    if device:
+        arguments.append(device)
+    run(arguments, cwd=release / "app", timeout=20)
+
+
 def main():
     parser = argparse.ArgumentParser()
     subs = parser.add_subparsers(dest="action", required=True)
@@ -311,6 +327,9 @@ def main():
     storage.add_argument("--primary", action="store_true", help="Use /mnt/storage/dev as the default workspace")
     check = subs.add_parser("verify")
     check.add_argument("--public", action="store_true")
+    bridge = subs.add_parser("windows")
+    bridge.add_argument("command", choices=("init", "list", "enroll", "revoke"))
+    bridge.add_argument("device", nargs="?")
     args = parser.parse_args()
     try:
         need(os.geteuid() == 0, "Run this command with sudo")
@@ -323,6 +342,8 @@ def main():
             fcntl.flock(lock, fcntl.LOCK_EX)
             if args.action == "install":
                 install()
+            elif args.action == "windows":
+                windows(args.command, args.device)
             else:
                 enable_storage(args.uuid, primary=args.primary)
     except (InstallError, PolicyError, OSError, ValueError) as exc:

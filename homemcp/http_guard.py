@@ -10,6 +10,7 @@ import asyncio
 from starlette.responses import JSONResponse
 
 from .config import Config
+from .windows_bridge import AGENT_PATH
 
 HEADERS = [(b"cache-control", b"no-store"), (b"x-content-type-options", b"nosniff"),
            (b"referrer-policy", b"same-origin"), (b"x-frame-options", b"DENY"),
@@ -36,7 +37,7 @@ class Guard:
         if scope["method"] not in {"GET", "HEAD", "POST", "DELETE"}:
             return await reject(405)
         large_body = (scope["path"] == self.config.mcp_path or
-                      (not self.config.public_prefix and scope["path"] == "/windows-agent/v1/result"))
+                      scope["path"] == self.config.public_prefix + AGENT_PATH + "/result")
         cap = 2 * 1024 * 1024 if large_body else 16384
         body = bytearray()
         async def collect():

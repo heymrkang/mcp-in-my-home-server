@@ -98,6 +98,22 @@ sudo /opt/home-mcp/src/scripts/tunnel enable-storage "$wd_uuid"
 
 파일 도구 로그에는 작업 이름과 성공 여부가 기록된다. Ubuntu 자체의 systemd 로그는 시스템 저널 설정을 따른다. 정상 분리할 때는 작업을 끝내고 SSH에서 `sudo systemctl stop mnt-storage.mount`로 파일시스템을 내린다. 지정한 UUID 장치가 다시 인식되면 udev가 마운트를 요청한다. 재연결은 `findmnt --mountpoint /mnt/storage`와 `workspace_status`의 `storage_ready`로 확인한다.
 
-터널 설치판의 도구는 `host_status`, `workspace_status`, `files_list`, `files_read`, `files_image`, `files_write`, `files_mkdir`, `host_run`이다. 호스트 초기 설치와 업데이트는 SSH에서 실행한다.
+터널 설치판은 파일·호스트 도구와 등록한 Windows 장치의 조회 및 작업 도구를 제공한다. 호스트 초기 설치와 업데이트는 SSH에서 실행한다.
+
+## Windows Agent 재연결
+
+등록한 HDD가 연결된 상태에서 `dev`의 개인 SSH 터미널에서 기기별로 새 토큰을 발급한다.
+
+```bash
+sudo /opt/home-mcp/src/scripts/tunnel windows enroll home-desktop
+sudo /opt/home-mcp/src/scripts/tunnel windows enroll home-notebook
+sudo /opt/home-mcp/src/scripts/tunnel windows enroll office-desktop
+```
+
+이미 등록된 장치의 토큰을 교체하려면 먼저 같은 ID를 `windows revoke`로 폐기한다. 토큰은 해당 PC의 입력창에서 사용한다. 서버의 장치 등록과 작업 결과는 `/mnt/storage/.home-mcp-windows`에 저장된다. HDD가 분리되면 Windows 도구는 저장소 오류를 반환하고 Home MCP의 호스트 도구는 계속 사용할 수 있다.
+
+기존 Windows Agent 폴더의 `Settings.bat`에서 OFF를 선택하고 수동 실행 창을 닫는다. 관리자 권한 Windows PowerShell에서 `scripts/reconnect-windows.ps1`을 실행한다. 경로가 기본 설치 위치와 다르면 `-InstallPath`로 지정한다. 장치 이름 및 새 토큰을 입력한 뒤 `Settings.bat`에서 ON을 선택한다.
+
+Agent는 `/home-mcp/windows-agent/v1/poll`과 `/home-mcp/windows-agent/v1/result`로 아웃바운드 HTTPS 요청을 보낸다. 위의 기존 터널 경로 규칙을 사용한다. ChatGPT에서 Home MCP 도구 목록을 새로 고쳐 `windows_devices`와 `windows_info`를 확인한다. Godot GUI 도구에는 로그인하고 잠금을 해제한 세션이 필요하다.
 
 향후 Maker와 PixelFX는 각각 별도 loopback 포트와 경로를 사용한다. 해당 앱이 실제 경로, 자체 인증과 discovery를 지원할 때 각 앱의 route를 추가한다. 이 설치는 두 앱을 설치하거나 포트를 배정하지 않는다.

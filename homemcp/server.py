@@ -24,7 +24,7 @@ from .http_guard import Guard
 from .oauth import OAuth
 from .runner_client import call
 from .phase2_tools import register as register_phase2, register_host_run
-from .windows_bridge import WindowsHub, register_windows
+from .windows_bridge import TUNNEL_DB, WindowsHub, register_windows
 
 
 def create_app():
@@ -129,13 +129,13 @@ def create_app():
         """Create a directory in the active workspace. Its parent must already exist."""
         return await invoke("files_mkdir", {"path": path})
 
-    windows_hub = None
     if tunnel:
         @mcp.tool(title="호스트 상태", annotations=read, meta=security)
         async def host_status() -> CallToolResult:
             """Show uptime, memory and disk inventory using fixed read-only system data."""
             return await invoke("host_status", {})
         register_host_run(mcp, security, partial(broker_call, socket_path=TUNNEL_BROKER_SOCKET))
+        windows_hub = WindowsHub(TUNNEL_DB, tunnel=True, initialize=False)
     else:
         @mcp.tool(title="짧은 터미널 실행", annotations=write, meta=security)
         async def terminal_run(command: str, cwd: str = ".", timeout_seconds: int = 60) -> CallToolResult:
@@ -146,7 +146,7 @@ def create_app():
 
         register_phase2(mcp, security)
         windows_hub = WindowsHub()
-        register_windows(mcp, security, windows_hub)
+    register_windows(mcp, security, windows_hub)
     async def health(_request):
         return JSONResponse({"application": "home-mcp", "phase": 2, "alive": True, "validation": "NOT_RUN"})
     app = mcp.streamable_http_app()
@@ -154,8 +154,7 @@ def create_app():
         # The tunnel's origin is HTTP. Do not emit a slash-correction redirect to that scheme.
         app.router.redirect_slashes = False
     app.router.routes.extend(OAuth(config, store).routes())
-    if windows_hub is not None:
-        app.router.routes.extend(windows_hub.routes())
+    app.router.routes.extend(windows_hub.routes(config.public_prefix))
     app.router.routes.append(Route(config.public_prefix + "/health", health, methods=["GET"]))
     return Guard(app, config), config
 

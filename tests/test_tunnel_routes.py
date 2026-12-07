@@ -16,6 +16,7 @@ from homemcp.auth_store import AuthStore, digest, password_hash
 from homemcp.broker_client import TUNNEL_BROKER_SOCKET
 from homemcp.config import Config, PolicyError, TUNNEL_SOURCE, TUNNEL_WORKSPACE, load_config
 from homemcp.oauth import OAuth
+from homemcp.windows_bridge import ACTIONS
 
 
 class PublicPrefixTests(unittest.TestCase):
@@ -94,6 +95,15 @@ class TunnelRoutes(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.status_code, 401)
         self.broker.assert_not_awaited()
 
+    async def test_windows_agent_routes_are_scoped_and_hdd_optional(self):
+        for name in ("poll", "result"):
+            suffix = "/windows-agent/v1/" + name
+            self.assertEqual((await self.client.post(suffix, json={})).status_code, 404)
+            with patch("homemcp.windows_bridge.verify_mount", side_effect=PolicyError("STORAGE_NOT_MOUNTED")):
+                response = await self.client.post("/home-mcp" + suffix, json={"body": "x" * 20000})
+            self.assertEqual(response.status_code, 503 if name == "result" else 413)
+        self.assertEqual((await self.client.get("/home-mcp/health")).status_code, 200)
+
     async def test_owner_consent_and_token(self):
         verifier = "v" * 64
         challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).rstrip(b"=").decode()
@@ -131,7 +141,8 @@ class TunnelRoutes(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(tools.status_code, 200)
         self.assertEqual({item["name"] for item in tools.json()["result"]["tools"]},
                          {"host_status", "workspace_status", "files_list", "files_read", "files_image",
-                          "files_write", "files_mkdir", "host_run"})
+                          "files_write", "files_mkdir", "host_run", "windows_devices",
+                          "windows_request_status"} | ACTIONS)
         self.assertEqual(host.status_code, 200)
         self.assertEqual(host.json()["result"]["structuredContent"]["stdout"], "0\n")
         self.broker.assert_awaited_once_with("host_run", {"command": "id -u", "cwd": "/", "timeout_seconds": 60},

@@ -10,6 +10,7 @@ import stat
 import subprocess
 from uuid import UUID
 
+from homemcp.config import TUNNEL_WINDOWS_DIRECTORY
 from homemcp.operation import directory
 from homemcp.tunnel_files import DIRECTORY_FLAGS, _mount_id
 from .common import InstallError, need
@@ -102,7 +103,7 @@ def _child(parent, name, uid, gid, mode, stage, mount_id):
         os.close(fd)
 
 
-def prepare_storage(uuid: str, uid: int, gid: int, *, primary=False) -> None:
+def prepare_storage(uuid: str, uid: int, gid: int, *, primary=False, windows=False) -> None:
     """Verify the mount before creating the HDD workspace."""
     need(os.geteuid() == 0 and uid > 0 and gid > 0, 'Root installer and a dedicated service user are required')
     try:
@@ -122,7 +123,9 @@ def prepare_storage(uuid: str, uid: int, gid: int, *, primary=False) -> None:
         stack.callback(os.rmdir, stage_name, dir_fd=root)
         stage = os.open(stage_name, DIRECTORY_FLAGS, dir_fd=root)
         stack.callback(os.close, stage)
-        if primary:
+        if windows:
+            stack.enter_context(_child(root, TUNNEL_WINDOWS_DIRECTORY, uid, gid, 0o700, stage, mount_id))
+        elif primary:
             stack.enter_context(_child(root, 'dev', uid, gid, 0o700, stage, mount_id))
         else:
             dev = stack.enter_context(_child(root, 'dev', 0, 0, 0o755, stage, mount_id))

@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+from contextlib import closing, contextmanager
 import hashlib
 import hmac
 import json
@@ -16,6 +17,7 @@ import pwd
 import re
 import secrets
 import sqlite3
+import stat
 import time
 import uuid
 from pathlib import Path
@@ -24,9 +26,12 @@ from mcp.types import CallToolResult, ImageContent, TextContent, ToolAnnotations
 from starlette.responses import JSONResponse
 from starlette.routing import Route
 
-from .config import STATE
+from .config import PolicyError, STATE, TUNNEL_WINDOWS_DIRECTORY
+from .tunnel_files import verify_mount
 
 DB = Path(STATE) / "windows-agents.sqlite3"
+TUNNEL_DB = Path("/mnt/storage") / TUNNEL_WINDOWS_DIRECTORY / "windows-agents.sqlite3"
+AGENT_PATH = "/windows-agent/v1"
 DEVICE_ID = re.compile(r"^[a-z][a-z0-9-]{1,31}$")
 REQUEST_ID = re.compile(r"^[a-f0-9]{32}$")
 ACTIONS = frozenset({
@@ -57,13 +62,18 @@ def as_json(value):
 
 
 class WindowsHub:
-    def __init__(self, path: Path = DB):
+    def __init__(self, path: Path = DB, *, tunnel=False, initialize=True):
         self.path = Path(path)
+        self.tunnel = tunnel
+        self.started_at = time.time() if tunnel else 0
         # The systemd gateway has UMask=0077. Never put secrets in the checkout.
-        self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        if self.path.is_symlink():
-            raise RuntimeError("WINDOWS_DB_SYMLINK")
-        with self._connect() as db:
+        if not tunnel:
+            self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if initialize:
+            self.initialize()
+
+    def initialize(self):
+        with self._connect(create=True) as db:
             db.executescript("""
                 CREATE TABLE IF NOT EXISTS devices(
                     device TEXT PRIMARY KEY,
@@ -87,11 +97,30 @@ class WindowsHub:
             """)
         os.chmod(self.path, 0o600)
 
-    def _connect(self):
-        db = sqlite3.connect(str(self.path), timeout=5)
-        db.row_factory = sqlite3.Row
-        db.execute("PRAGMA busy_timeout=5000")
-        return db
+    @contextmanager
+    def _connect(self, *, create=False):
+        if self.tunnel:
+            try:
+                verify_mount()
+                parent = self.path.parent.lstat()
+                if (not stat.S_ISDIR(parent.st_mode) or parent.st_uid != os.geteuid()
+                        or parent.st_mode & 0o077
+                        or parent.st_dev != Path("/mnt/storage").stat().st_dev):
+                    raise PolicyError("WINDOWS_STORAGE_UNAVAILABLE")
+            except (OSError, PolicyError):
+                raise PolicyError("WINDOWS_STORAGE_UNAVAILABLE") from None
+        if self.path.is_symlink():
+            raise PolicyError("WINDOWS_DB_SYMLINK")
+        uri = self.path.absolute().as_uri() + ("?mode=rwc" if create else "?mode=rw")
+        try:
+            connection = sqlite3.connect(uri, uri=True, timeout=5)
+        except sqlite3.OperationalError:
+            if self.tunnel:
+                raise PolicyError("WINDOWS_STORAGE_UNAVAILABLE") from None
+            raise
+        with closing(connection) as db, db:
+            db.row_factory = sqlite3.Row
+            yield db
 
     def enroll(self, device: str) -> str:
         device = validate_device(device)
@@ -130,7 +159,7 @@ class WindowsHub:
             "revoked": bool(row["revoked"]),
         } for row in rows]
 
-    def _authorized(self, request):
+    def _authorized(self, request, db):
         device = request.headers.get("x-windows-device", "")
         bearer = request.headers.get("authorization", "")
         if not DEVICE_ID.fullmatch(device) or not bearer.startswith("Bearer "):
@@ -138,9 +167,8 @@ class WindowsHub:
         token = bearer[7:]
         if not (40 <= len(token) <= 128 and token.isascii()):
             return None
-        with self._connect() as db:
-            row = db.execute("SELECT token_hash,revoked FROM devices WHERE device=?",
-                             (device,)).fetchone()
+        row = db.execute("SELECT token_hash,revoked FROM devices WHERE device=?",
+                         (device,)).fetchone()
         if row is None or row["revoked"]:
             return None
         digest = hashlib.sha256(token.encode("ascii")).hexdigest()
@@ -152,19 +180,20 @@ class WindowsHub:
                        (time.time(), device))
 
     async def poll(self, request):
-        device = self._authorized(request)
-        if device is None:
-            return JSONResponse({"error": "DEVICE_UNAUTHORIZED"}, status_code=401)
-        self._seen(device)
         # One agent polls for each device. Claims are transactional even if
         # clients accidentally start two copies of the same configured ZIP.
-        for _ in range(38):
+        for attempt in range(38):
             with self._connect() as db:
                 db.execute("BEGIN IMMEDIATE")
+                device = self._authorized(request, db)
+                if device is None:
+                    return JSONResponse({"error": "DEVICE_UNAUTHORIZED"}, status_code=401)
+                if attempt == 0:
+                    db.execute("UPDATE devices SET last_seen=? WHERE device=?", (time.time(), device))
                 row = db.execute(
                     "SELECT id, action, args FROM requests "
-                    "WHERE device=? AND state='QUEUED' ORDER BY created LIMIT 1",
-                    (device,),
+                    "WHERE device=? AND state='QUEUED' AND created>=? ORDER BY created LIMIT 1",
+                    (device, self.started_at),
                 ).fetchone()
                 if row:
                     db.execute("UPDATE requests SET state='RUNNING', updated=? "
@@ -180,9 +209,9 @@ class WindowsHub:
                             media_type="application/json; charset=utf-8")
 
     async def result(self, request):
-        device = self._authorized(request)
-        if device is None:
-            return JSONResponse({"error": "DEVICE_UNAUTHORIZED"}, status_code=401)
+        with self._connect() as db:
+            if self._authorized(request, db) is None:
+                return JSONResponse({"error": "DEVICE_UNAUTHORIZED"}, status_code=401)
         if int(request.headers.get("content-length") or 0) > MAX_RESULT:
             return JSONResponse({"error": "RESULT_TOO_LARGE"}, status_code=413)
         raw = await request.body()
@@ -199,6 +228,10 @@ class WindowsHub:
         except (ValueError, TypeError, KeyError):
             return JSONResponse({"error": "INVALID_RESULT"}, status_code=400)
         with self._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            device = self._authorized(request, db)
+            if device is None:
+                return JSONResponse({"error": "DEVICE_UNAUTHORIZED"}, status_code=401)
             row = db.execute("SELECT state FROM requests WHERE id=? AND device=?",
                              (identifier, device)).fetchone()
             if row is None:
@@ -217,10 +250,18 @@ class WindowsHub:
         self._seen(device)
         return JSONResponse({"ok": True, "delivered": True})
 
-    def routes(self):
+    def routes(self, prefix=""):
+        def storage_response(handler):
+            async def endpoint(request):
+                try:
+                    return await handler(request)
+                except (PolicyError, sqlite3.OperationalError):
+                    return JSONResponse({"error": "WINDOWS_STORAGE_UNAVAILABLE"}, status_code=503)
+            return endpoint
+
         return [
-            Route("/windows-agent/v1/poll", self.poll, methods=["POST"]),
-            Route("/windows-agent/v1/result", self.result, methods=["POST"]),
+            Route(prefix + AGENT_PATH + "/poll", storage_response(self.poll), methods=["POST"]),
+            Route(prefix + AGENT_PATH + "/result", storage_response(self.result), methods=["POST"]),
         ]
 
     def request_status(self, device: str, identifier: str):
@@ -228,7 +269,7 @@ class WindowsHub:
         if not isinstance(identifier, str) or not REQUEST_ID.fullmatch(identifier):
             return {"ok": False, "error": "INVALID_REQUEST_ID"}
         with self._connect() as db:
-            row = db.execute("SELECT state, result, updated FROM requests "
+            row = db.execute("SELECT state, result, created, updated FROM requests "
                              "WHERE id=? AND device=?", (identifier, device)).fetchone()
         if row is None:
             return {"ok": False, "error": "REQUEST_NOT_FOUND"}
@@ -240,6 +281,8 @@ class WindowsHub:
         stale = (row["state"] == "RUNNING"
                  and time.time() - row["updated"] >= MAX_TOOL_WAIT)
         state = "UNKNOWN" if stale else row["state"]
+        if state == "QUEUED" and row["created"] < self.started_at:
+            state = "CANCELLED"
         response = {"ok": True, "request_id": identifier,
                     "state": state, "result": result}
         if state == "UNKNOWN":
@@ -312,6 +355,13 @@ def register_windows(mcp, security, hub: WindowsHub):
     mutate = ToolAnnotations(readOnlyHint=False, destructiveHint=True,
                              idempotentHint=False, openWorldHint=True)
 
+    def json_result(value):
+        return CallToolResult(content=[TextContent(type="text", text=as_json(value))],
+                              structuredContent=value, isError=not value["ok"])
+
+    def storage_error():
+        return json_result({"ok": False, "error": "WINDOWS_STORAGE_UNAVAILABLE"})
+
     async def dispatch(device_id, action, args):
         try:
             raw = await hub.invoke(device_id, action, args)
@@ -331,6 +381,8 @@ def register_windows(mcp, security, hub: WindowsHub):
                 structuredContent=value,
                 isError=bool(raw.get("isError", not value.get("ok", False))),
             )
+        except (PolicyError, sqlite3.OperationalError):
+            return storage_error()
         except (ValueError, TypeError, KeyError):
             value = {"ok": False, "error": "WINDOWS_BRIDGE_REJECTED"}
             return CallToolResult(content=[TextContent(type="text", text=as_json(value))],
@@ -339,16 +391,18 @@ def register_windows(mcp, security, hub: WindowsHub):
     @mcp.tool(title="Windows 장치 목록", annotations=readonly, meta=security)
     async def windows_devices() -> CallToolResult:
         """List enrolled Windows agents, their IDs, last check-in, and online state."""
-        value = {"ok": True, "devices": hub.devices()}
-        return CallToolResult(content=[TextContent(type="text", text=as_json(value))],
-                              structuredContent=value, isError=False)
+        try:
+            return json_result({"ok": True, "devices": hub.devices()})
+        except (PolicyError, sqlite3.OperationalError):
+            return storage_error()
 
     @mcp.tool(title="Windows 요청 결과 조회", annotations=readonly, meta=security)
     async def windows_request_status(device_id: str, request_id: str) -> CallToolResult:
         """Look up a previous request ID after a timeout; never blindly retry writes."""
-        value = hub.request_status(device_id, request_id)
-        return CallToolResult(content=[TextContent(type="text", text=as_json(value))],
-                              structuredContent=value, isError=not value["ok"])
+        try:
+            return json_result(hub.request_status(device_id, request_id))
+        except (PolicyError, sqlite3.OperationalError):
+            return storage_error()
 
     @mcp.tool(title="Windows PC 정보", annotations=readonly, meta=security)
     async def windows_info(device_id: str) -> CallToolResult:
@@ -453,15 +507,18 @@ def register_windows(mcp, security, hub: WindowsHub):
 
 def main():
     parser = argparse.ArgumentParser(description="Home MCP: outbound Windows device management")
-    parser.add_argument("command", choices=["enroll", "list", "revoke"])
+    parser.add_argument("--tunnel", action="store_true", help="Use the tunnel profile's HDD database")
+    parser.add_argument("command", choices=["enroll", "init", "list", "revoke"])
     parser.add_argument("device", nargs="?")
     args = parser.parse_args()
     service_uid = pwd.getpwnam("home-mcp").pw_uid
     if os.geteuid() != service_uid:
         parser.error("run as home-mcp service user (sudo runuser -u home-mcp -- ...)")
     os.umask(0o077)
-    hub = WindowsHub()
-    if args.command == "list":
+    hub = WindowsHub(TUNNEL_DB, tunnel=True, initialize=args.command in ("init", "enroll")) if args.tunnel else WindowsHub()
+    if args.command == "init":
+        print("Windows Bridge state initialized.")
+    elif args.command == "list":
         for row in hub.devices():
             print(f'{row["device"]}: {"ONLINE" if row["online"] else "OFFLINE"}'
                   + (" REVOKED" if row["revoked"] else ""))
