@@ -19,8 +19,11 @@ if ((AutoStart-State) -ne 'OFF' -or @(Find-AgentProcess 'Run.ps1').Count -gt 0 -
     throw 'Select OFF in Settings.bat and close any manual Start.bat session, then retry.'
 }
 
+$newOrigin = 'https://mcp.12190529.xyz/home-mcp'
+$previousOrigin = $null
 if (Test-Path -LiteralPath $script:ConfigPath) {
     $current = Load-Config
+    $previousOrigin = [string]$current.origin
     if (!$DeviceId) { $DeviceId = [string]$current.device }
     if ($DeviceId -cne [string]$current.device) {
         throw 'The requested device ID differs from the installed Agent.'
@@ -39,13 +42,25 @@ try {
 
     Ensure-Dirs
     Secure-DataDir
+    if ($previousOrigin -and $previousOrigin -cne $newOrigin) {
+        $archive = Join-Path $script:DataDir ('retired-queues-' + [Guid]::NewGuid().ToString('N'))
+        foreach ($name in @('requests', 'outbox')) {
+            $queue = Join-Path $script:DataDir $name
+            if (@(Get-ChildItem -LiteralPath $queue -Force).Count -eq 0) { continue }
+            if (!(Test-Path -LiteralPath $archive)) {
+                New-Item -ItemType Directory -Path $archive | Out-Null
+            }
+            Move-Item -LiteralPath $queue -Destination (Join-Path $archive $name)
+        }
+        Ensure-Dirs
+    }
     $guiTokenPath = Join-Path $script:DataDir 'gui-token.txt'
     if (!(Test-Path -LiteralPath $guiTokenPath)) {
         Write-Utf8 $guiTokenPath (New-Token 32)
     }
     Save-Json $script:ConfigPath @{
         version = 2
-        origin = 'https://mcp.12190529.xyz/home-mcp'
+        origin = $newOrigin
         device = $DeviceId
         token = $token
     }
