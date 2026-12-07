@@ -28,6 +28,10 @@ class TunnelRuntimeTests(unittest.TestCase):
         self.addCleanup(self.runtime.log.handlers[0].close)
 
     def test_ssd_tools_work_with_hdd_unavailable(self):
+        # The installer gives the workspace parent search permission only.
+        parent = self.workspace.parent
+        parent.chmod(0o111)
+        self.addCleanup(parent.chmod, 0o700)
         self.hdd.assert_not_called()
         self.assertEqual(self.runtime.database, str(self.state / "tunnel-oauth.sqlite3"))
         status = self.runtime.invoke("workspace_status", {})

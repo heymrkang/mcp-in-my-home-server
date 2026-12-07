@@ -40,18 +40,19 @@ def target(value, reads, writing=False, *, root=None):
 
 def directory(path):
     """Walk using directory descriptors; never follow a link during the traversal."""
-    fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    traversal_flags = os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    fd = os.open("/", traversal_flags)
     try:
         for component in path.strip("/").split("/"):
             if not component:
                 continue
-            next_fd = os.open(component, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=fd)
+            next_fd = os.open(component, traversal_flags, dir_fd=fd)
             os.close(fd)
             fd = next_fd
-        return fd
-    except BaseException:
+        # Only the final directory needs read permission. Ancestors may be search-only.
+        return os.open(".", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC, dir_fd=fd)
+    finally:
         os.close(fd)
-        raise
 
 
 def open_file(path, flags):

@@ -86,10 +86,14 @@ def prepare_ssd_workspace(user):
          and stat.S_IMODE(info.st_mode) == 0o700, "Unexpected SSD workspace owner or permissions")
 
 
-def verify_broker():
+def verify_local_operations():
     probe = """
 import asyncio
 from homemcp.broker_client import TUNNEL_BROKER_SOCKET, call
+from homemcp.tunnel_files import invoke
+workspace = invoke("workspace_status", {}, ssd=True)
+if not workspace.get("ok"):
+    raise SystemExit("SSD workspace verification failed: " + workspace["error"])
 command = ('test "$(/usr/bin/readlink /proc/self/ns/mnt)" = "$(/usr/bin/readlink /proc/1/ns/mnt)"'
            ' && /usr/bin/id -u')
 result = asyncio.run(call("host_run", {"command": command, "timeout_seconds": 5},
@@ -98,7 +102,7 @@ raise SystemExit(0 if result.get("ok") and result.get("stdout", "").strip() == "
 """
     run(["/usr/sbin/runuser", "-u", ACCOUNT, "--", ACTIVE / "venv/bin/python", "-B", "-s", "-c", probe],
         cwd=ACTIVE / "app", timeout=20)
-    print("Verified local command broker: UID 0 and host mount namespace")
+    print("Verified SSD workspace and local command broker: UID 0 and host mount namespace")
 
 
 def verify(public=False, attempts=1):
@@ -131,7 +135,7 @@ def verify(public=False, attempts=1):
                 exc.close()
             print(f"Verified {origin}{config.mcp_path}: health, OAuth discovery, HTTP 401 challenge")
             if not public:
-                verify_broker()
+                verify_local_operations()
             return
         except (error.URLError, TimeoutError, ConnectionError):
             if attempt + 1 == attempts:
