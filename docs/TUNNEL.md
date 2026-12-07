@@ -52,7 +52,7 @@ sudo cat /var/lib/home-mcp/setup-credentials.json
 
 ChatGPT의 MCP 서버 URL은 `https://mcp.12190529.xyz/home-mcp`다. 끝에 슬래시를 붙이면 다른 경로다. 인증은 OAuth를 선택하고 로컬 파일의 `client_id`와 `client_secret`을 입력한다. 연결 시 브라우저가 요청하는 비밀번호는 `owner_password`다. ChatGPT 관리 화면에 표시된 리디렉션 URI가 초기 설정과 다르면 `/etc/home-mcp/config.json`의 `oauth_redirect_uris`에 표시된 주소를 정확히 등록하고 서비스를 재시작한다.
 
-`host_status`는 가동 시간, RAM과 디스크 인벤토리를 조회한다. `workspace_status`는 기본 SSD 작업장과 등록된 HDD 작업장의 상태를 반환한다. 파일 도구에서 상대 경로는 SSD를 사용한다. HDD를 사용하려면 `/mnt/storage/dev/workspace`로 시작하는 절대 경로를 지정한다. HDD 접근은 등록 UUID와 실제 마운트가 일치할 때 동작한다.
+`host_status`는 가동 시간, RAM과 디스크 인벤토리를 조회한다. `workspace_status`는 기본 작업장과 SSD·HDD 상태를 반환한다. 파일 도구에서 상대 경로는 기본 작업장을 사용한다. HDD 접근은 등록 UUID와 실제 마운트가 일치할 때 동작한다. HDD를 기본 작업장으로 등록한 뒤 분리하면 상대 경로 작업은 오류를 반환한다. 이때도 `/var/lib/home-mcp/workspace`로 시작하는 절대 경로로 SSD 파일에 접근할 수 있다.
 
 `host_run`은 소유자 OAuth로 인증된 세션에서 호스트 root 명령을 실행한다. 명령별 웹 승인이나 대상 등록은 필요 없다. 시스템 서비스, 디스크 및 설치된 Docker를 관리할 수 있다. 첫 동작 검증에는 `host_run(command="id -u")`를 사용한다. 명령 한도는 120초, stdout과 stderr는 각각 64KiB다. 연결이 끊겼을 때는 실제 결과를 확인한 뒤 다시 실행한다.
 
@@ -84,13 +84,16 @@ sudo /opt/home-mcp/src/scripts/tunnel enable-storage "$wd_uuid"
 
 등록하면 서비스 계정 전용 `/mnt/storage/dev/workspace`가 준비된다. 등록 때 실제 마운트와 fstab이 일치해야 한다. 기존 작업 디렉터리가 다른 소유자에 속하면 설치기가 상태를 알린다. 게이트웨이는 계속 실행되고 현재 OAuth 연결을 사용할 수 있다.
 
+새 HDD에서 `/mnt/storage/dev` 자체를 기본 작업장으로 쓰려면 위 명령에 `--primary`를 붙인다. 설치기는 서비스 계정 전용 디렉터리를 생성하며 기존 디렉터리의 소유권은 보존한다.
+
 | 위치 | 용도 |
 | --- | --- |
 | SSD `/opt/home-mcp`, `/etc/home-mcp` | 소스, 실행본, Python 환경과 설정 |
 | SSD `/var/lib/home-mcp/private` | 인증 상태, SQLite OAuth DB, 회전하는 파일 도구 로그 |
-| SSD `/var/lib/home-mcp/workspace` | 기본 파일 작업장 |
+| SSD `/var/lib/home-mcp/workspace` | 기본 파일 작업장 또는 명시적으로 선택하는 SSD 작업장 |
 | RAM `/run/home-mcp-tunnel-root` | 호스트 명령에 제공하는 임시 디렉터리 |
-| HDD `/mnt/storage/dev/workspace` | 대용량 파일의 선택 작업장 |
+| HDD `/mnt/storage/dev` | `--primary` 등록 시 기본 작업장 |
+| HDD `/mnt/storage/dev/workspace` | 일반 등록 시 선택 작업장 |
 | HDD `/mnt/storage/mcp/maker-mcp` 및 `/mnt/storage/mcp/pixelfx-mcp` | 추후 두 서비스를 설치할 위치 |
 
 파일 도구 로그에는 작업 이름과 성공 여부가 기록된다. Ubuntu 자체의 systemd 로그는 시스템 저널 설정을 따른다. 정상 분리할 때는 작업을 끝내고 SSH에서 `sudo systemctl stop mnt-storage.mount`로 파일시스템을 내린다. 지정한 UUID 장치가 다시 인식되면 udev가 마운트를 요청한다. 재연결은 `findmnt --mountpoint /mnt/storage`와 `workspace_status`의 `storage_ready`로 확인한다.

@@ -1,5 +1,6 @@
 """HDD loss must leave Home MCP's SSD state and workspace available."""
 import os
+from contextlib import contextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
@@ -50,3 +51,42 @@ class TunnelRuntimeTests(unittest.TestCase):
         result = self.runtime.invoke("files_write", {"path": path, "content": "HDD"})
         self.assertEqual(result, {"ok": False, "error": "STORAGE_DEVICE_UNAVAILABLE"})
         self.assertEqual(list(self.workspace.iterdir()), [])
+
+    def test_primary_hdd_disconnect_keeps_relative_paths_on_hdd(self):
+        with patch.object(tunnel_files, "primary_enabled", return_value=True):
+            status = self.runtime.invoke("workspace_status", {})
+            self.assertEqual(status["workspace"], "/mnt/storage/dev")
+            self.assertFalse(status["workspace_ready"])
+            self.assertTrue(status["ssd_ready"])
+            args = {"path": "memo", "content": "HDD"}
+            self.assertEqual(self.runtime.invoke("files_write", args)["error"], "STORAGE_DEVICE_UNAVAILABLE")
+            self.assertEqual(list(self.workspace.iterdir()), [])
+            self.assertTrue(self.runtime.invoke("files_write", {**args, "path": str(self.workspace / "memo")})["ok"])
+
+    def test_primary_hdd_relative_paths_use_dev_root(self):
+        disk_root = self.workspace.parent / "hdd"
+        disk_root.mkdir()
+        dev = disk_root / "dev"
+        dev.mkdir(mode=0o700)
+        if os.getuid() == 0:
+            os.chown(dev, self.uid, os.getgid())
+
+        @contextmanager
+        def disk():
+            fd = os.open(disk_root, tunnel_files.DIRECTORY_FLAGS)
+            try:
+                yield fd, {}
+            finally:
+                os.close(fd)
+
+        with (patch.object(tunnel_files, "_disk", disk),
+              patch.object(tunnel_files, "primary_enabled", return_value=True),
+              patch.object(tunnel_files, "HDD_ROOT", str(dev)),
+              patch.object(tunnel_runtime, "WORKSPACE", str(dev))):
+            status = self.runtime.invoke("workspace_status", {})
+            self.assertEqual(status["workspace"], str(dev))
+            self.assertTrue(status["workspace_ready"])
+            self.assertTrue(self.runtime.invoke("files_write", {"path": "memo", "content": "HDD"})["ok"])
+            self.assertEqual((dev / "memo").read_text(), "HDD")
+            self.assertEqual(list(self.workspace.iterdir()), [])
+            self.assertEqual(self.runtime.invoke("files_mkdir", {"path": ".home-mcp"})["error"], "PATH_NOT_ALLOWED")

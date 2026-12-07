@@ -10,9 +10,11 @@ from uuid import UUID
 
 from . import operation
 from .config import TUNNEL_SSD_WORKSPACE, TUNNEL_WORKSPACE as WORKSPACE, PolicyError, admin_file, require
+from .config import WORKSPACE as HDD_ROOT, within
 
 MOUNT = "/mnt/storage"
 UUID_FILE = "/etc/home-mcp/storage-uuid"
+PRIMARY_FILE = "/etc/home-mcp/storage-workspace"
 DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 
 
@@ -34,6 +36,15 @@ def _device():
         return device.st_rdev
     except (OSError, ValueError):
         raise PolicyError("STORAGE_DEVICE_UNAVAILABLE") from None
+
+
+def primary_enabled():
+    try:
+        value = admin_file(PRIMARY_FILE).strip()
+    except FileNotFoundError:
+        return False
+    require(value == HDD_ROOT.encode(), "HDD_WORKSPACE_CONFIG_INVALID")
+    return True
 
 
 def _mount_root(fd, records, mountpoint, root):
@@ -111,6 +122,23 @@ def _ssd_workspace():
 def _workspace():
     with _data_directory("workspace") as (fd, root_id):
         yield _Files(fd, root_id)
+
+
+@contextmanager
+def _primary_workspace():
+    with _disk() as (disk, records):
+        fd = os.open("dev", DIRECTORY_FLAGS, dir_fd=disk)
+        try:
+            info = os.fstat(fd)
+            require(info.st_dev == os.fstat(disk).st_dev, "WORKSPACE_DEVICE_MISMATCH")
+            require(info.st_uid == os.geteuid() and not info.st_mode & 0o077,
+                    "HDD_WORKSPACE_PERMISSIONS")
+            root_id = _mount_id(fd)
+            if root_id != _mount_id(disk):
+                _mount_root(fd, records, HDD_ROOT, "/dev")
+            yield _Files(fd, root_id, root=HDD_ROOT)
+        finally:
+            os.close(fd)
 
 
 class _Files:
@@ -220,15 +248,19 @@ class _Files:
         return {"path": path, "bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()}
 
 
-def invoke(operation_name, arguments, *, ssd=False):
+def invoke(operation_name, arguments, *, ssd=False, primary=False):
     """Return the same result envelope as the legacy runner, without running a shell."""
     try:
         require(os.geteuid() != 0, "ROOT_GATEWAY_FORBIDDEN")
         require(isinstance(arguments, dict), "INVALID_ARGUMENTS")
-        with (_ssd_workspace() if ssd else _workspace()) as files:
+        open_workspace = _ssd_workspace if ssd else _primary_workspace if primary else _workspace
+        with open_workspace() as files:
             root = files.root
             if operation_name == "workspace_status":
                 return {"ok": True, "workspace": root, "storage_ready": True}
+            if primary and not ssd:
+                path = operation.target(arguments.get("path", "."), [], root=root)
+                require(not within(HDD_ROOT + "/.home-mcp", path), "PATH_NOT_ALLOWED")
             if operation_name == "files_list":
                 result = operation.list_files(arguments, [], root=root, open_directory=files.directory)
             elif operation_name == "files_mkdir":

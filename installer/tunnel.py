@@ -24,7 +24,7 @@ from .main import snapshot
 from .tunnel_storage import prepare_storage
 from homemcp import __version__
 from homemcp.bootstrap import create_owner
-from homemcp.config import TUNNEL_SOURCE, TUNNEL_SSD_WORKSPACE, TUNNEL_WORKSPACE, PolicyError, load_config
+from homemcp.config import TUNNEL_SOURCE, TUNNEL_SSD_WORKSPACE, TUNNEL_WORKSPACE, WORKSPACE, PolicyError, load_config
 
 SOURCE = Path(TUNNEL_SOURCE)
 ACTIVE = ROOT / "tunnel-release"
@@ -35,6 +35,7 @@ BROKER_SERVICE = "home-mcp-tunnel-root.service"
 BROKER_SOCKET = "home-mcp-tunnel-root.socket"
 MOUNT_CONF = Path(str(UNIT_PATH) + ".d/20-storage.conf")
 UUID_FILE = ETC / "storage-uuid"
+PRIMARY_FILE = ETC / "storage-workspace"
 RULE = Path("/etc/udev/rules.d/90-home-mcp-storage.rules")
 MARK = "# Managed by the Home MCP tunnel installer\n"
 ORIGIN = "https://mcp.12190529.xyz"
@@ -278,7 +279,7 @@ def install():
     print(f"Installed {sha}. SSD mode. Reconnect OAuth if upgrading from the old tunnel profile.")
 
 
-def enable_storage(value):
+def enable_storage(value, *, primary=False):
     try:
         uuid = str(UUID(value))
     except ValueError:
@@ -286,14 +287,19 @@ def enable_storage(value):
     need(UNIT_PATH.is_file() and ACTIVE.is_symlink(), "Install the tunnel service first")
     if UUID_FILE.exists():
         need(root_owned(UUID_FILE).read_text().strip() == uuid, "A different disk is already registered")
+    if PRIMARY_FILE.exists() or PRIMARY_FILE.is_symlink():
+        need(root_owned(PRIMARY_FILE).read_text().strip() == WORKSPACE, "Invalid HDD workspace configuration")
+        primary = True
     previous_managed(RULE)
     user = account()
-    prepare_storage(uuid, user.pw_uid, user.pw_gid)
+    prepare_storage(uuid, user.pw_uid, user.pw_gid, primary=primary)
     write(UUID_FILE, uuid + "\n", 0o644)
     managed(RULE, f'ACTION=="add", SUBSYSTEM=="block", ENV{{DEVTYPE}}=="partition", ENV{{ID_FS_UUID}}=="{uuid}", '
             'TAG+="systemd", ENV{SYSTEMD_WANTS}+="mnt-storage.mount"\n')
     run(["udevadm", "control", "--reload"])
-    print("Optional HDD workspace registered. OAuth and the gateway remain on SSD.")
+    if primary:
+        write(PRIMARY_FILE, WORKSPACE + "\n", 0o644)
+    print(f"HDD workspace registered: {WORKSPACE if primary else TUNNEL_WORKSPACE}")
 
 
 def main():
@@ -302,6 +308,7 @@ def main():
     subs.add_parser("install")
     storage = subs.add_parser("enable-storage")
     storage.add_argument("uuid")
+    storage.add_argument("--primary", action="store_true", help="Use /mnt/storage/dev as the default workspace")
     check = subs.add_parser("verify")
     check.add_argument("--public", action="store_true")
     args = parser.parse_args()
@@ -317,7 +324,7 @@ def main():
             if args.action == "install":
                 install()
             else:
-                enable_storage(args.uuid)
+                enable_storage(args.uuid, primary=args.primary)
     except (InstallError, PolicyError, OSError, ValueError) as exc:
         print(f"Home MCP: {exc}", file=sys.stderr)
         raise SystemExit(1)
