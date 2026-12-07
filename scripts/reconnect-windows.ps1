@@ -34,6 +34,21 @@ if ($DeviceId -cnotmatch '^[a-z][a-z0-9-]{1,31}$') {
     throw 'Use the exact device ID enrolled on dev.'
 }
 
+function Save-ReconnectConfiguration($config) {
+    $temporary = $script:ConfigPath + '.' + [Guid]::NewGuid().ToString('N') + '.tmp'
+    try {
+        Write-Utf8 $temporary (ConvertTo-AgentJson $config)
+        if ([IO.File]::Exists($script:ConfigPath)) {
+            # Windows PowerShell 5.1 coerces plain $null to an empty string here.
+            [IO.File]::Replace($temporary, $script:ConfigPath, [NullString]::Value)
+        } else {
+            [IO.File]::Move($temporary, $script:ConfigPath)
+        }
+    } finally {
+        [IO.File]::Delete($temporary)
+    }
+}
+
 $secret = Read-Host "New device token for $DeviceId" -AsSecureString
 $pointer = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($secret)
 try {
@@ -58,7 +73,7 @@ try {
     if (!(Test-Path -LiteralPath $guiTokenPath)) {
         Write-Utf8 $guiTokenPath (New-Token 32)
     }
-    Save-Json $script:ConfigPath @{
+    Save-ReconnectConfiguration @{
         version = 2
         origin = $newOrigin
         device = $DeviceId
